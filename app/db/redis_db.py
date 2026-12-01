@@ -8,6 +8,9 @@ config = get_settings()
 async def get_redis(request: Request):
     return request.app.state.redis
 
+async def get_redis_scripts(request: Request):
+    return request.app.state.redis_scripts
+
 async def add_token_to_grace_period(redis_client: redis.Redis, jti: str, access_token:str, refresh_token:str):
     payload = {
         "access_token" : access_token,

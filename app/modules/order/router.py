@@ -9,7 +9,8 @@ from fastapi.concurrency import run_in_threadpool
 from app.db.database import get_db
 from app.modules.users.models import User
 from app.modules.users.security import get_current_user
-from app.db.redis_db import get_redis
+from app.db.redis_db import get_redis, get_redis_scripts
+from app.db.redis_script import RedisScripts
 from app.core.logger import log
 from .schema import (OrderResponseSchema,
                         OrderSchema,
@@ -19,7 +20,6 @@ from .schema import (OrderResponseSchema,
 
 from .service import (
     create_order_service,
-    delete_order_service,
     get_all_orders,
     get_order_service,
     parse_sms_transaction,
@@ -41,9 +41,9 @@ config = get_settings()
 router = APIRouter(prefix="/orders", tags=["orders"])
 
 @router.post("/create-order",response_model=OrderResponseSchema ,status_code=status.HTTP_201_CREATED)
-async def create_order(order_data:OrderSchema, current_user: Annotated[User, Depends(get_current_user)], session:AsyncSession = Depends(get_db), redis_client: redis.Redis = Depends(get_redis)):
+async def create_order(order_data:OrderSchema, current_user: Annotated[User, Depends(get_current_user)], session:AsyncSession = Depends(get_db), redis_client: redis.Redis = Depends(get_redis), redis_scripts: RedisScripts = Depends(get_redis_scripts)):
     try :
-        create_order = await create_order_service(current_user, order_data.amount, session, redis_client)
+        create_order = await create_order_service(current_user, order_data.amount, session, redis_client, redis_scripts)
         if not create_order :
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No free amount is available ")
 
@@ -80,14 +80,6 @@ async def get_orders(current_user: Annotated[User, Depends(get_current_user)], s
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,detail="There is no orders")
     return orders
 
-@router.delete("/delete/{order_id}",status_code=status.HTTP_204_NO_CONTENT)
-async def delete_order(current_user: Annotated[User, Depends(get_current_user)],order_id:int,session:AsyncSession = Depends(get_db)):
-    try :
-        await delete_order_service(order_id,current_user.id,session)
-        await session.commit()
-    except OrderNotFoundError:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,detail="Order not found")
-    return None
 
 
 

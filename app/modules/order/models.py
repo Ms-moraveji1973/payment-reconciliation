@@ -119,4 +119,9 @@ class OutBoxOrderEvent(Base):
             created_at,
             postgresql_where=text("status = 'PENDING'")
             ),
+        Index(
+            "idx_outbox_processing_locked_at",
+            locked_at,
+            postgresql_where=text("status = 'PROCESSING'"),
+        ),
     )

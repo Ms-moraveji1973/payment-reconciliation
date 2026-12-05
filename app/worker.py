@@ -1,6 +1,7 @@
 import asyncio
 import json
 import time
+import os, socket
 import redis.asyncio as redis
 from redis.exceptions import TimeoutError
 from functools import partial
@@ -170,7 +171,8 @@ async def main():
     redis_client = redis.Redis(host=config.REDIS_HOST, port=config.REDIS_PORT, db=0, decode_responses=True)
     redis_scripts = RedisScripts(redis_client)
     queue = MessageQueue(redis_client, stream_name="pending_orders_queue")
-    worker = Worker(queue, group_name="orders_processors", worker_id="worker-1")
+    worker_id = os.getenv("WORKER_ID") or f"worker-{socket.gethostname()}-{os.getpid()}"
+    worker = Worker(queue, group_name="orders_processors", worker_id=worker_id)
     dependencies_handler = partial(handle_payment, redis_scripts=redis_scripts)
     worker.register_handler("payment", dependencies_handler)
     try:

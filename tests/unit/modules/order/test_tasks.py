@@ -267,8 +267,17 @@ async def test_process_outbox_updates_errors_only():
 
     assert mock_session.execute.await_count == 1
     call_args = mock_session.execute.await_args[0]
+    expected_params = [
+        {
+            "event_id": item["id"],
+            "status": item["status"],
+            "retry_count": item["retry_count"],
+            "last_error": item["last_error"],
+        }
+        for item in updates
+    ]
     # Verify parameter list passed to batch update
-    assert call_args[1] == updates
+    assert call_args[1] == expected_params
 
 
 @pytest.mark.asyncio
@@ -326,12 +335,10 @@ async def test_process_outbox_event_success_flow(mocker):
         return_value=events,
     )
 
-    update_1 = {"id": 1, "status": EventStatus.PUBLISHED, "retry_count": 0, "last_error": None}
-    update_2 = {"id": 2, "status": EventStatus.PUBLISHED, "retry_count": 0, "last_error": None}
-    mocker.patch(
-        "app.modules.order.tasks.process_single_outbox_event",
+    mock_enqueue_batch = mocker.patch(
+        "app.modules.order.tasks.MessageQueue.enqueue_batch",
         new_callable=AsyncMock,
-        side_effect=[update_1, update_2],
+        return_value=["1700000000000-0", "1700000000000-1"],
     )
 
     mock_updates = mocker.patch(
@@ -348,4 +355,58 @@ async def test_process_outbox_event_success_flow(mocker):
     count = await process_outbox_event(mock_redis)
 
     assert count == 2
-    mock_updates.assert_awaited_once_with(mock_session, [update_1, update_2])
+    mock_enqueue_batch.assert_awaited_once_with([{"amount": 1000}, {"amount": 2000}])
+    expected_updates = [
+        {"id": 1, "status": EventStatus.PUBLISHED, "retry_count": 0, "last_error": None},
+        {"id": 2, "status": EventStatus.PUBLISHED, "retry_count": 0, "last_error": None},
+    ]
+    mock_updates.assert_awaited_once_with(mock_session, expected_updates)
+
+
+@pytest.mark.asyncio
+async def test_process_outbox_event_mixed_valid_invalid_and_partial_redis_error(mocker):
+    mock_redis = AsyncMock()
+    events = [
+        {"id": 1, "data": {"amount": 1000}, "retry_count": 0},
+        {"id": 2, "data": {"amount": -50}, "retry_count": 0},
+        {"id": 3, "data": {"amount": 3000}, "retry_count": 1},
+    ]
+
+    mocker.patch(
+        "app.modules.order.tasks.claim_process_events",
+        new_callable=AsyncMock,
+        return_value=events,
+    )
+    mock_dlq = mocker.patch(
+        "app.modules.order.tasks.MessageQueue.enqueue_dead_letter",
+        new_callable=AsyncMock,
+        return_value="dlq-1-0",
+    )
+    mocker.patch(
+        "app.modules.order.tasks.MessageQueue.enqueue_batch",
+        new_callable=AsyncMock,
+        return_value=["1700000000000-0", RedisError("Stream write failed")],
+    )
+    mock_updates = mocker.patch(
+        "app.modules.order.tasks.process_outbox_updates",
+        new_callable=AsyncMock,
+    )
+
+    mock_session = AsyncMock()
+    mock_get_session = MagicMock()
+    mock_get_session.return_value.__aenter__ = AsyncMock(return_value=mock_session)
+    mock_get_session.return_value.__aexit__ = AsyncMock()
+    mocker.patch("app.modules.order.tasks.get_session", mock_get_session)
+
+    count = await process_outbox_event(mock_redis)
+
+    assert count == 3
+    mock_dlq.assert_awaited_once()
+    mock_updates.assert_awaited_once_with(
+        mock_session,
+        [
+            {"id": 2, "status": EventStatus.FAILED, "retry_count": 0, "last_error": "Amount must be positive"},
+            {"id": 1, "status": EventStatus.PUBLISHED, "retry_count": 0, "last_error": None},
+            {"id": 3, "status": EventStatus.PENDING, "retry_count": 2, "last_error": "Stream write failed"},
+        ],
+    )

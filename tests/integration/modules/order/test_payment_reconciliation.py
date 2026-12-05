@@ -7,6 +7,7 @@ from app.modules.order.handlers import handle_payment
 from app.modules.order.models import Order, PaymentIntent, OrderStatus, SMSTransaction
 from app.modules.order.queue_manager import MessageQueue, ConsumerGroup
 from app.modules.users.models import User
+from app.core.config import get_settings
 
 
 @pytest.mark.asyncio

@@ -184,8 +184,18 @@ async def process_outbox_updates(
             await session.execute(publish_stmt)
 
         if error_updates:
+            error_params = [
+                {
+                    "event_id": item["id"],
+                    "status": item["status"],
+                    "retry_count": item["retry_count"],
+                    "last_error": item["last_error"],
+                }
+                for item in error_updates
+            ]
             error_stmt = (
                 update(OutBoxOrderEvent)
+                .where(OutBoxOrderEvent.id == bindparam("event_id"))
                 .values(
                     status=bindparam("status"),
                     retry_count=bindparam("retry_count"),
@@ -193,23 +203,127 @@ async def process_outbox_updates(
                     locked_at=None,
                 )
             )
-            await session.execute(error_stmt, error_updates)
+            await session.execute(error_stmt, error_params, execution_options={"dml_strategy": "core_only"})
+
+def _build_redis_failure_update(
+    event_id: int,
+    retry_count: int,
+    error : Exception | str
+) -> dict[str, Any]:
+    attempts = retry_count + 1
+    if attempts >= MAX_OUTBOX_RETRIES:
+        log.critical(
+            f"Outbox event {event_id} exceeded max retries ({MAX_OUTBOX_RETRIES}). Moving to FAILED.",
+            event_id=event_id,
+            error=str(error),
+        )
+        return {
+            "id": event_id,
+            "status": EventStatus.FAILED,
+            "retry_count": attempts,
+            "last_error": f"Max retries ({MAX_OUTBOX_RETRIES}) reached. Last error: {error}",
+        }
+    return {
+        "id": event_id,
+        "status": EventStatus.PENDING,
+        "retry_count": attempts,
+        "last_error": str(error),
+    }
 
 
-async def process_outbox_event(redis_client: redis.Redis) -> int:
+async def _handle_invalid_outbox_event(
+    queue: MessageQueue,
+    event_id: int,
+    data: Any,
+    retry_count: int,
+    exc: InvalidOutboxPayload,
+) -> dict[str, Any]:
+    """Route malformed outbox payload to DLQ and return DB status update."""
+    try:
+        await queue.enqueue_dead_letter(
+            data=data,
+            event_id=event_id,
+            reason=str(exc),
+        )
+    except RedisError as redis_exc:
+        log.error(
+            "Failed to enqueue dead letter event",
+            event_id=event_id,
+            error=str(redis_exc),
+        )
+        attempts = retry_count + 1
+        if attempts >= MAX_OUTBOX_RETRIES:
+            return {
+                "id": event_id,
+                "status": EventStatus.FAILED,
+                "retry_count": attempts,
+                "last_error": f"DLQ Redis error after max retries: {redis_exc}",
+            }
+        return {
+            "id": event_id,
+            "status": EventStatus.PENDING,
+            "retry_count": attempts,
+            "last_error": f"Validation failed ({exc}) + DLQ Redis error: {redis_exc}",
+        }
+
+    return {
+        "id": event_id,
+        "status": EventStatus.FAILED,
+        "retry_count": retry_count,
+        "last_error": str(exc),
+    }
+
+
+async def process_outbox_event(redis_client: redis.Redis, batch_size: int = 200,) -> int:
     async with get_session() as session:
-        events = await claim_process_events(session, limit_s=100)
+        events = await claim_process_events(session, limit_s=batch_size)
 
     if not events:
         return 0
 
     queue = MessageQueue(redis_client)
     updates: list[dict[str, Any]] = []
+    valid_events: list[dict[str, Any]] = []
+    valid_payloads: list[dict[str, Any]] = []
 
     for event in events:
-        result = await process_single_outbox_event(queue, event)
-        updates.append(result)
+        event_id = event["id"]
+        data = event["data"]
+        retry_count = event["retry_count"] or 0
+        try:
+            validated = validate_event_data(data)
+        except InvalidOutboxPayload as exc:
+            updates.append(
+                await _handle_invalid_outbox_event(queue, event_id, data, retry_count, exc)
+            )
+        else:
+            valid_events.append(event)
+            valid_payloads.append(validated)
+        # result = await process_single_outbox_event(queue, event)
+        # updates.append(result)
 
+    if valid_events:
+        try:
+            results = await queue.enqueue_batch(valid_payloads)
+        except RedisError as exc:
+            for event in valid_events:
+                updates.append(
+                    _build_redis_failure_update(event["id"], event["retry_count"] or 0, exc)
+                )
+        else:
+            for event, result in zip(valid_events, results):
+                retry_count = event["retry_count"] or 0
+                if isinstance(result, Exception):
+                    updates.append(_build_redis_failure_update(event["id"], retry_count, result))
+                else:
+                    updates.append(
+                        {
+                            "id": event["id"],
+                            "status": EventStatus.PUBLISHED,
+                            "retry_count": retry_count,
+                            "last_error": None,
+                        }
+                    )
     async with get_session() as session:
         await process_outbox_updates(session, updates)
 

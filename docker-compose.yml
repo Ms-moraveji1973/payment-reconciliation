@@ -65,5 +65,20 @@ services:
       redis:
         condition: service_started
 
+  outbox-relay:
+    image: payment-app:latest
+    pull_policy: never
+    container_name: payment_outbox_relay_docker
+    command: python -m app.outbox_relay
+    env_file:
+      - .env
+    depends_on:
+      backend:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
 volumes:
   postgres_v18_data:

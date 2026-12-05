@@ -38,6 +38,33 @@ async def test_message_queue_enqueue(fake_redis):
 
 
 @pytest.mark.asyncio
+async def test_message_queue_enqueue_batch(fake_redis):
+    queue = MessageQueue(fake_redis, stream_name="test_order_queue")
+    items = [
+        {"amount": 1500001, "trace_id": "tx_1"},
+        {"amount": 1500002, "trace_id": "tx_2"},
+    ]
+
+    results = await queue.enqueue_batch(items)
+
+    assert len(results) == 2
+    assert all(isinstance(msg_id, str) for msg_id in results)
+    assert await fake_redis.xlen("test_order_queue") == 2
+
+    messages = await fake_redis.xrange("test_order_queue")
+    assert [json.loads(fields["data"]) for _, fields in messages] == items
+
+
+@pytest.mark.asyncio
+async def test_message_queue_enqueue_batch_empty(fake_redis):
+    queue = MessageQueue(fake_redis, stream_name="test_order_queue")
+    results = await queue.enqueue_batch([])
+
+    assert results == []
+    assert await fake_redis.xlen("test_order_queue") == 0
+
+
+@pytest.mark.asyncio
 async def test_message_queue_enqueue_dead_letter(fake_redis):
     queue = MessageQueue(fake_redis, stream_name="test_order_queue")
     dlq_id = await queue.enqueue_dead_letter(

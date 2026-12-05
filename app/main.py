@@ -8,7 +8,7 @@ from .modules.order import router as order
 from .modules.users import router as users
 from .modules.admin import router as admin
 
-from .scheduler import setup_scheduler
+# from .scheduler import setup_scheduler
 from .db.database import test_async_connection, SessionLocal
 from .db.redis_db import test_async_redis_connection # AmountSeeder
 from .db.redis_script import RedisScripts
@@ -37,12 +37,11 @@ async def lifespan(app : FastAPI):
             await app.state.redis.sadd(pending_key, *buffer)
             buffer.clear()
 
-    scheduler = setup_scheduler(app.state.redis)
-    scheduler.start()
-
+#    scheduler = setup_scheduler(app.state.redis)
+#    scheduler.start()
     yield
-    scheduler.shutdown()
     await app.state.redis.aclose()
+#   scheduler.shutdown()
 
     '''
     # await app.state.redis.delete('amounts')

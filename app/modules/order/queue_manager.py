@@ -38,6 +38,26 @@ class MessageQueue:
         logger.info(f"Enqueued message: {msg_id}")
         return msg_id
 
+    async def enqueue_batch(self, items: list[dict]) -> list[str | Exception]:
+        if not items:
+            return []
+
+        now_str = str(time.time())
+        async with self.redis.pipeline(transaction=False) as pipe:
+            for data in items:
+                payload = {
+                    "data": json.dumps(data),
+                    "created_at": now_str,
+                    "attempts": "0",
+                }
+                pipe.xadd(
+                    self.stream_name,
+                    payload,
+                    id="*",
+                    maxlen=self.max_len,
+                    approximate=True,
+                )
+            return await pipe.execute(raise_on_error=False)
 
     async def enqueue_dead_letter(self, data: dict, *, event_id: int, reason:str):
         payload = {

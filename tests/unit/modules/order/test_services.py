@@ -1,132 +1,250 @@
-import pytest
 import asyncio
+import math
+import pytest
 from unittest.mock import AsyncMock, MagicMock
+from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError, NoResultFound, MultipleResultsFound
 from redis.exceptions import RedisError
 
-from app.modules.order.service import (get_unique_amount, create_order_service, OrderStatus,
-                                    parse_sms_transaction, delete_order_service, process_pending_payment,
-                                    handle_transaction_service, get_pending_orders, create_transaction_service,
-                                    create_outbox_event_service)
+from app.core.config import get_settings
+from app.core.exceptions import DatabaseError
+from app.db.redis_script import _pick_probe_params
+from app.modules.order.schema import OrderSchema
+from app.modules.order.service import (
+    AmountSource,
+    OrderStatus,
+    create_order_service,
+    create_outbox_event_service,
+    create_transaction_service,
+    get_all_orders,
+    get_order_service,
+    get_pending_orders,
+    get_unique_amount,
+    get_unique_amount_from_postgres,
+    handle_transaction_service,
+    parse_sms_transaction,
+    process_pending_payment,
+)
 from app.modules.order.exceptions import (
-    OrderNotFoundError,
-    DuplicateUniqueAmountError,
-    PaymentIntentNotFoundError,
-    DuplicatePaymentIntentError,
-    InvalidSMSDataError,
-    DuplicateSMSTransactionError,
     DuplicateOutboxEventError,
+    DuplicatePaymentIntentError,
+    DuplicateSMSTransactionError,
+    DuplicateUniqueAmountError,
+    InvalidSMSDataError,
+    PaymentIntentNotFoundError,
 )
 
 
+@pytest.mark.parametrize("window", [1, 2, 3, 10, 500, 1000])
+def test_pick_probe_params_coprime_stride(window):
+    for _ in range(25):
+        start, stride = _pick_probe_params(window)
+        assert 0 <= start < window
+        assert 1 <= stride <= max(1, window - 1)
+        assert math.gcd(stride, window) == 1
+
+
+def test_order_schema_dynamic_bounds():
+    settings = get_settings()
+    valid_min = OrderSchema(amount=settings.MIN_ORDER_AMOUNT)
+    valid_large = OrderSchema(amount=500_000_000)
+    assert valid_min.amount == settings.MIN_ORDER_AMOUNT
+    assert valid_large.amount == 500_000_000
+
+    with pytest.raises(ValidationError):
+        OrderSchema(amount=settings.MIN_ORDER_AMOUNT - 1)
+
+    with pytest.raises(ValidationError):
+        OrderSchema(amount=settings.MAX_ORDER_AMOUNT + 1)
+
+
 @pytest.mark.asyncio
-async def test_get_unique_amount_concurrency(fake_redis, mock_session):
+async def test_get_unique_amount_concurrency(fake_redis, fake_redis_scripts, mock_session, mocker):
+    mocker.patch("app.modules.order.service.get_unique_amount_from_postgres", return_value=None)
 
-    free_amounts = [str(1000 + i) for i in range(30)]
-    await fake_redis.sadd('free_amounts', *free_amounts)
-    await fake_redis.sadd('amounts', *free_amounts)
-
-    tasks = [get_unique_amount(mock_session, fake_redis) for _ in range(50)]
+    base_amount = 1_500_000
+    window = 30
+    tasks = [
+        get_unique_amount(mock_session, fake_redis, fake_redis_scripts, base_amount=base_amount, window=window)
+        for _ in range(50)
+    ]
     results = await asyncio.gather(*tasks)
 
     successful_amounts = [amount for amount in results if amount is not None]
     failed_requests = [amount for amount in results if amount is None]
 
     assert len(successful_amounts) == 30
-
     assert len(failed_requests) == 20
-
     assert len(set(successful_amounts)) == 30
-
-    remaining_in_free = await fake_redis.scard('free_amounts')
-    assert remaining_in_free == 0
-
-    pending_count = await fake_redis.scard('pending_orders')
-    assert pending_count == 30
+    assert all(base_amount + 1 <= int(a) <= base_amount + window for a in successful_amounts)
+    assert all(a.source == AmountSource.REDIS for a in successful_amounts)
+    assert await fake_redis.scard(fake_redis_scripts.pending_key) == 30
 
 
 @pytest.mark.asyncio
-async def test_get_unique_amount_fallback(fake_redis, mock_session, mocker):
-    fake_redis.spop = AsyncMock(side_effect=RedisError())
-    mock_unique_amount = mocker.patch("app.modules.order.service.get_unique_amount_from_postgres")
-    mock_unique_amount.return_value = 1247981
+async def test_get_unique_amount_overlapping_base_amounts_no_collision(fake_redis, fake_redis_scripts, mock_session, mocker):
+    mocker.patch("app.modules.order.service.get_unique_amount_from_postgres", return_value=None)
 
-    amount = await get_unique_amount(mock_session, fake_redis)
-
-    assert amount == 1247981
-    fake_redis.spop.assert_awaited_once()
-    mock_unique_amount.assert_awaited_once()
+    tasks = [
+        get_unique_amount(mock_session, fake_redis, fake_redis_scripts, base_amount=1_000_000, window=50)
+        for _ in range(30)
+    ] + [
+        get_unique_amount(mock_session, fake_redis, fake_redis_scripts, base_amount=1_000_020, window=50)
+        for _ in range(30)
+    ]
+    results = await asyncio.gather(*tasks)
+    successful = [int(r) for r in results if r is not None]
+    assert len(successful) == 60
+    assert len(set(successful)) == 60
 
 
 @pytest.mark.asyncio
-async def test_create_order(fake_redis, mock_session, fake_user_data, amount=1510000):
-    exact_amount = 1520001
-    await fake_redis.sadd('free_amounts', str(exact_amount))
-    await fake_redis.sadd('amounts', str(exact_amount))
+async def test_get_unique_amount_fallback_on_redis_error(fake_redis, fake_redis_scripts, mock_session, mocker):
+    mocker.patch.object(fake_redis_scripts, "acquire_amount", side_effect=RedisError("Redis down"))
+    mock_unique_amount = mocker.patch(
+        "app.modules.order.service.get_unique_amount_from_postgres",
+        return_value=2_500_042,
+    )
 
-    order = await create_order_service(fake_user_data, amount, mock_session, fake_redis)
+    amount = await get_unique_amount(
+        mock_session,
+        fake_redis,
+        fake_redis_scripts,
+        base_amount=2_500_000,
+        window=500,
+    )
+
+    assert amount == 2_500_042
+    assert amount.source == AmountSource.POSTGRES
+    mock_unique_amount.assert_awaited_once_with(mock_session, base_amount=2_500_000, window=500)
+
+
+@pytest.mark.asyncio
+async def test_get_unique_amount_fallback_when_redis_window_exhausted(
+    fake_redis, fake_redis_scripts, mock_session, mocker
+):
+    mocker.patch.object(fake_redis_scripts, "acquire_amount", return_value=None)
+    mock_unique_amount = mocker.patch(
+        "app.modules.order.service.get_unique_amount_from_postgres",
+        return_value=1_500_010,
+    )
+
+    amount = await get_unique_amount(
+        mock_session,
+        fake_redis,
+        fake_redis_scripts,
+        base_amount=1_500_000,
+        window=500,
+    )
+
+    assert amount == 1_500_010
+    assert amount.source == AmountSource.POSTGRES
+    mock_unique_amount.assert_awaited_once_with(mock_session, base_amount=1_500_000, window=500)
+
+
+@pytest.mark.asyncio
+async def test_create_order_success(fake_redis, fake_redis_scripts, mock_session, fake_user_data):
+    base_amount = 2_000_000
+    order = await create_order_service(fake_user_data, base_amount, mock_session, fake_redis, fake_redis_scripts)
+
+    assert order is not None
     assert order.user_id == fake_user_data.id
-    assert order.payment_intent.exact_amount
-    assert order.amount == amount
+    assert order.amount == base_amount
     assert order.payment_intent.status == OrderStatus.PENDING
-
-    is_in_free = await fake_redis.sismember("free_amounts", str(exact_amount))
-    is_in_pending = await fake_redis.sismember("pending_orders", str(exact_amount))
-
-    assert not is_in_free
-    assert bool(is_in_pending)
+    assert order.payment_intent.base_amount == base_amount
+    assert base_amount + 1 <= order.payment_intent.exact_amount <= base_amount + get_settings().UNIQUE_AMOUNT_WINDOW
+    assert getattr(order, "_allocation_source") == AmountSource.REDIS
+    assert await fake_redis.sismember(fake_redis_scripts.pending_key, str(order.payment_intent.exact_amount))
 
 
 @pytest.mark.asyncio
-async def test_create_order_duplicate(fake_redis, mock_session, fake_user_data, amount=1510000):
-    exact_amount = 1520001
-    await fake_redis.sadd('free_amounts', str(exact_amount))
-    await fake_redis.sadd('amounts', str(exact_amount))
+async def test_create_order_price_collision_self_heals_and_retries(
+    fake_redis, fake_redis_scripts, mock_session, fake_user_data, mocker
+):
+    attempts = 0
 
-    mock_session.flush = AsyncMock(side_effect=IntegrityError("stmt","params",Exception("DB constraint violated")))
+    async def fake_acquire_with_sadd(base_amount, window=None):
+        nonlocal attempts
+        attempts += 1
+        val = 2_000_001 if attempts == 1 else 2_000_002
+        await fake_redis.sadd(fake_redis_scripts.pending_key, str(val))
+        return val
+
+    mocker.patch.object(fake_redis_scripts, "acquire_amount", side_effect=fake_acquire_with_sadd)
+    mock_session.flush = AsyncMock(
+        side_effect=[
+            IntegrityError("stmt", "params", Exception('duplicate key value violates unique constraint "idx_pending_price"')),
+            None,
+        ]
+    )
+
+    order = await create_order_service(fake_user_data, 2_000_000, mock_session, fake_redis, fake_redis_scripts)
+
+    assert order is not None
+    assert order.payment_intent.exact_amount == 2_000_002
+    # Colliding 2_000_001 remains in pending_amounts (self-healing)
+    assert await fake_redis.sismember(fake_redis_scripts.pending_key, "2000001")
+    assert await fake_redis.sismember(fake_redis_scripts.pending_key, "2000002")
+
+
+@pytest.mark.asyncio
+async def test_create_order_price_collision_exhausted_raises_duplicate(
+    fake_redis, fake_redis_scripts, mock_session, fake_user_data, mocker
+):
+    mock_session.flush = AsyncMock(
+        side_effect=IntegrityError(
+            "stmt",
+            "params",
+            Exception('duplicate key value violates unique constraint "idx_pending_price"'),
+        )
+    )
 
     with pytest.raises(DuplicateUniqueAmountError, match=r"Duplicate unique amount"):
-        await create_order_service(fake_user_data, amount, mock_session, fake_redis)
+        await create_order_service(
+            fake_user_data,
+            1_510_000,
+            mock_session,
+            fake_redis,
+            fake_redis_scripts,
+            max_retries=2,
+        )
 
-    is_in_free = await fake_redis.sismember("free_amounts", str(exact_amount))
-    is_in_pending = await fake_redis.sismember("pending_orders", str(exact_amount))
 
-    assert is_in_free
-    assert not is_in_pending
+@pytest.mark.asyncio
+async def test_create_order_non_collision_integrity_error_releases_redis(
+    fake_redis, fake_redis_scripts, mock_session, fake_user_data
+):
+    mock_session.flush = AsyncMock(
+        side_effect=IntegrityError("stmt", "params", Exception("foreign key violation on user_id"))
+    )
+
+    with pytest.raises(DatabaseError, match=r"Database integrity error occurred"):
+        await create_order_service(fake_user_data, 1_510_000, mock_session, fake_redis, fake_redis_scripts)
+
+    assert await fake_redis.scard(fake_redis_scripts.pending_key) == 0
 
 
-@pytest.mark.parametrize("sms, expected_type",
+@pytest.mark.asyncio
+async def test_create_order_no_free_amount(fake_redis, fake_redis_scripts, mock_session, fake_user_data, mocker):
+    mocker.patch("app.modules.order.service.get_unique_amount", return_value=None)
+    order = await create_order_service(fake_user_data, 1_510_000, mock_session, fake_redis, fake_redis_scripts)
+    assert order is None
+
+
+@pytest.mark.parametrize(
+    "sms, expected_type",
     [
-        pytest.param(
-            "",
-            type(None),
-            id="none_type_test"
-            ),
-
+        pytest.param("", type(None), id="none_type_test"),
         pytest.param(
             "بلو \nواریز پول\nمحمد عزیز\n1760021ریال به حساب شما نشست.\nموجودی: ۱۲۴۱۲۴۲۲۱۰ ریال\n۱۱:۴۸\n۱۴۰۵.۰۳.۱۲",
             dict,
-            id="dict_type_test"
-            )
-    ]
+            id="dict_type_test",
+        ),
+    ],
 )
 def test_parse_sms_transaction(sms, expected_type):
     parse_sms = parse_sms_transaction(sms)
     assert isinstance(parse_sms, expected_type)
-
-
-@pytest.mark.asyncio
-async def test_delete_order(mock_session, fake_user_data, order_id:int=129):
-    mock_result = MagicMock()
-    mock_result.scalars.return_value.first.return_value = None
-    mock_session.execute.return_value = mock_result
-
-    with pytest.raises(OrderNotFoundError, match=r"Order not found"):
-        await delete_order_service(order_id, fake_user_data.id, mock_session)
-
-    mock_session.execute.assert_called_once()
-    mock_session.delete.assert_not_called()
-
 
 
 @pytest.mark.asyncio
@@ -145,7 +263,7 @@ async def test_processing_pending_payment(mock_session, amount=1219518):
 
 @pytest.mark.asyncio
 async def test_handle_transaction(mocker, mock_session, fake_redis):
-    fake_sms_data = {"trace_id":"398xmm38b3jx-12382"}
+    fake_sms_data = {"trace_id": "398xmm38b3jx-12382"}
     mocker_create_tra = mocker.patch("app.modules.order.service.create_transaction_service", new_callable=AsyncMock)
     fake_transaction = MagicMock()
     fake_transaction.id = 131
@@ -153,23 +271,22 @@ async def test_handle_transaction(mocker, mock_session, fake_redis):
     fake_transaction.trace_id = fake_sms_data["trace_id"]
     mocker_create_tra.return_value = fake_transaction
 
-    transaction_data =  {
-                "transaction_id": fake_transaction.id,
-                "trace_id":fake_transaction.trace_id,
-                "amount":fake_transaction.sms_amount,
-                "type":"payment"
-                        }
+    transaction_data = {
+        "transaction_id": fake_transaction.id,
+        "trace_id": fake_transaction.trace_id,
+        "amount": fake_transaction.sms_amount,
+        "type": "payment",
+    }
 
     mocker_outbox = mocker.patch("app.modules.order.service.create_outbox_event_service", new_callable=AsyncMock)
     mocker_outbox_instance = MagicMock()
     mocker_outbox_instance.data = transaction_data
     mocker_outbox.return_value = mocker_outbox_instance
 
-
     handle_transaction = await handle_transaction_service(fake_sms_data, mock_session, fake_redis)
 
-    assert handle_transaction['status'] == 'accepted'
-    assert handle_transaction['transaction_id'] == 131
+    assert handle_transaction["status"] == "accepted"
+    assert handle_transaction["transaction_id"] == 131
 
     mocker_outbox.assert_awaited_once_with(mock_session, transaction_data)
     mock_session.commit.assert_awaited_once()
@@ -195,21 +312,39 @@ async def test_get_pending_orders(mock_session, limit=1):
     mock_result.scalars.return_value.all.return_value = [fake_payment]
     pendign_orders = await get_pending_orders(mock_session, limit, 0)
 
-    assert pendign_orders['next_cursor'] == 12
-    assert len(pendign_orders['orders']) == 1
+    assert pendign_orders["next_cursor"] == 12
+    assert len(pendign_orders["orders"]) == 1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sms_data, expected",
-                         [
-                             pytest.param({"sms_amount":None, "sms_time":2341, "sms_date":"sakldjfa", "sms_inventory":2312, "webhook_payload": "alsdkfjasldfj"},
-                                          pytest.raises(InvalidSMSDataError, match="error_missing_fields"),
-                                          id="none_amount"),
-                            pytest.param({"sms_amount":2341, "sms_time":None, "sms_date":"sakldjfa", "sms_inventory":2312, "webhook_payload": "alsdkfjasldfj"},
-                                         pytest.raises(InvalidSMSDataError, match="error_missing_fields"),
-                                         id="none_payload")
-                         ])
-async def test_create_transaction_service(mock_session,sms_data, expected):
+@pytest.mark.parametrize(
+    "sms_data, expected",
+    [
+        pytest.param(
+            {
+                "sms_amount": None,
+                "sms_time": 2341,
+                "sms_date": "sakldjfa",
+                "sms_inventory": 2312,
+                "webhook_payload": "alsdkfjasldfj",
+            },
+            pytest.raises(InvalidSMSDataError, match="error_missing_fields"),
+            id="none_amount",
+        ),
+        pytest.param(
+            {
+                "sms_amount": 2341,
+                "sms_time": None,
+                "sms_date": "sakldjfa",
+                "sms_inventory": 2312,
+                "webhook_payload": "alsdkfjasldfj",
+            },
+            pytest.raises(InvalidSMSDataError, match="error_missing_fields"),
+            id="none_payload",
+        ),
+    ],
+)
+async def test_create_transaction_service(mock_session, sms_data, expected):
     with expected:
         await create_transaction_service(sms_data, mock_session)
 
@@ -217,15 +352,7 @@ async def test_create_transaction_service(mock_session,sms_data, expected):
 
 
 @pytest.mark.asyncio
-async def test_create_order_no_free_amount(fake_redis, mock_session, fake_user_data):
-    # Empty redis sets -> unique_amount returns None
-    order = await create_order_service(fake_user_data, 1510000, mock_session, fake_redis)
-    assert order is None
-
-
-@pytest.mark.asyncio
 async def test_get_order_service_found(mock_session):
-    from app.modules.order.service import get_order_service
     fake_order = MagicMock()
     fake_order.id = 10
     fake_order.user_id = 1
@@ -240,7 +367,6 @@ async def test_get_order_service_found(mock_session):
 
 @pytest.mark.asyncio
 async def test_get_order_service_not_found(mock_session):
-    from app.modules.order.service import get_order_service
     mock_result = MagicMock()
     mock_result.scalars.return_value.first.return_value = None
     mock_session.execute.return_value = mock_result
@@ -250,22 +376,7 @@ async def test_get_order_service_not_found(mock_session):
 
 
 @pytest.mark.asyncio
-async def test_delete_order_success(mock_session):
-    fake_order = MagicMock()
-    fake_order.id = 5
-    fake_order.user_id = 2
-
-    mock_result = MagicMock()
-    mock_result.scalars.return_value.first.return_value = fake_order
-    mock_session.execute.return_value = mock_result
-
-    await delete_order_service(order_id=5, user_id=2, session=mock_session)
-    mock_session.delete.assert_awaited_once_with(fake_order)
-
-
-@pytest.mark.asyncio
 async def test_get_all_orders(mock_session, fake_user_data):
-    from app.modules.order.service import get_all_orders
     fake_order1 = MagicMock()
     fake_order2 = MagicMock()
 
@@ -279,23 +390,7 @@ async def test_get_all_orders(mock_session, fake_user_data):
 
 
 @pytest.mark.asyncio
-async def test_get_unique_amount_from_postgres_empty_pending(mocker, mock_session):
-    from app.modules.order.service import get_unique_amount_from_postgres
-
-    mock_result = MagicMock()
-    mock_result.scalar_one_or_none.return_value = 1523456
-    mock_session.execute.return_value = mock_result
-
-    amount = await get_unique_amount_from_postgres(mock_session)
-    assert amount is not None
-    assert 1500000 <= amount <= 1550000
-    mock_session.execute.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 async def test_get_unique_amount_from_postgres_with_base_amount(mock_session):
-    from app.modules.order.service import get_unique_amount_from_postgres
-
     mock_result = MagicMock()
     mock_result.scalar_one_or_none.return_value = 1510042
     mock_session.execute.return_value = mock_result
@@ -303,81 +398,103 @@ async def test_get_unique_amount_from_postgres_with_base_amount(mock_session):
     amount = await get_unique_amount_from_postgres(mock_session, base_amount=1510000, window=200)
     assert amount == 1510042
     mock_session.execute.assert_awaited_once()
+    call_params = mock_session.execute.await_args[0][1]
+    assert call_params == {"start_val": 1510001, "end_val": 1510200}
 
 
 @pytest.mark.asyncio
-async def test_create_order_fallback_postgres_success(fake_redis, mock_session, fake_user_data, mocker):
-    from app.modules.order.service import create_order_service, AmountSource, AllocatedAmount
-    fake_redis.spop = AsyncMock(side_effect=RedisError())
-    fake_redis.smove = AsyncMock()
-    fake_redis.sadd = AsyncMock()
+async def test_get_unique_amount_from_postgres_bigint(mock_session):
+    large_base = 3_500_000_000
+    mock_result = MagicMock()
+    mock_result.scalar_one_or_none.return_value = large_base + 77
+    mock_session.execute.return_value = mock_result
+
+    amount = await get_unique_amount_from_postgres(mock_session, base_amount=large_base, window=500)
+    assert amount == large_base + 77
+    compiled_sql = str(mock_session.execute.await_args[0][0].text)
+    assert "AS bigint" in compiled_sql
+
+
+@pytest.mark.asyncio
+async def test_create_order_fallback_postgres_success(
+    fake_redis, fake_redis_scripts, mock_session, fake_user_data, mocker
+):
+    mocker.patch.object(fake_redis_scripts, "acquire_amount", side_effect=RedisError("Redis unavailable"))
+    release_spy = mocker.spy(fake_redis_scripts, "release_amount")
 
     mocker.patch(
         "app.modules.order.service.get_unique_amount_from_postgres",
-        return_value=1510025
+        return_value=1510025,
     )
 
-    order = await create_order_service(fake_user_data, 1510000, mock_session, fake_redis)
+    order = await create_order_service(fake_user_data, 1510000, mock_session, fake_redis, fake_redis_scripts)
 
     assert order is not None
     assert order.payment_intent.exact_amount == 1510025
     assert order.amount == 1510000
-    # Redis compensation should NOT be called on success or during fallback
-    fake_redis.smove.assert_not_called()
-    fake_redis.sadd.assert_not_called()
+    assert getattr(order, "_allocation_source") == AmountSource.POSTGRES
+    release_spy.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_create_order_fallback_postgres_collision_and_retry(fake_redis, mock_session, fake_user_data, mocker):
-    from app.modules.order.service import create_order_service
-    fake_redis.spop = AsyncMock(side_effect=RedisError())
-    fake_redis.smove = AsyncMock()
-    fake_redis.sadd = AsyncMock()
+async def test_create_order_fallback_postgres_collision_and_retry(
+    fake_redis, fake_redis_scripts, mock_session, fake_user_data, mocker
+):
+    mocker.patch.object(fake_redis_scripts, "acquire_amount", side_effect=RedisError("Redis unavailable"))
+    release_spy = mocker.spy(fake_redis_scripts, "release_amount")
 
-    # First attempt returns 1510001 (collides), second attempt returns 1510002 (succeeds)
     mock_postgres = mocker.patch(
         "app.modules.order.service.get_unique_amount_from_postgres",
-        side_effect=[1510001, 1510002]
+        side_effect=[1510001, 1510002],
     )
-
-    # First flush raises IntegrityError, second flush succeeds
     mock_session.flush = AsyncMock(
-        side_effect=[IntegrityError("stmt", "params", Exception("unique violation")), None]
+        side_effect=[
+            IntegrityError("stmt", "params", Exception('unique constraint "idx_pending_price"')),
+            None,
+        ]
     )
 
-    order = await create_order_service(fake_user_data, 1510000, mock_session, fake_redis, max_retries=3)
+    order = await create_order_service(
+        fake_user_data,
+        1510000,
+        mock_session,
+        fake_redis,
+        fake_redis_scripts,
+        max_retries=3,
+    )
 
     assert order is not None
     assert order.payment_intent.exact_amount == 1510002
     assert mock_postgres.call_count == 2
-    # Redis compensation must never be called when Redis was down
-    fake_redis.smove.assert_not_called()
-    fake_redis.sadd.assert_not_called()
+    release_spy.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_create_order_fallback_postgres_exhausted_retries(fake_redis, mock_session, fake_user_data, mocker):
-    from app.modules.order.service import create_order_service
-    fake_redis.spop = AsyncMock(side_effect=RedisError())
-    fake_redis.smove = AsyncMock()
-    fake_redis.sadd = AsyncMock()
+async def test_create_order_fallback_postgres_exhausted_retries(
+    fake_redis, fake_redis_scripts, mock_session, fake_user_data, mocker
+):
+    mocker.patch.object(fake_redis_scripts, "acquire_amount", side_effect=RedisError("Redis unavailable"))
+    release_spy = mocker.spy(fake_redis_scripts, "release_amount")
 
     mocker.patch(
         "app.modules.order.service.get_unique_amount_from_postgres",
-        side_effect=[1510001, 1510002, 1510003]
+        side_effect=[1510001, 1510002, 1510003],
     )
-
-    # All flushes fail with IntegrityError
     mock_session.flush = AsyncMock(
-        side_effect=IntegrityError("stmt", "params", Exception("unique violation"))
+        side_effect=IntegrityError("stmt", "params", Exception('unique constraint "idx_pending_price"'))
     )
 
     with pytest.raises(DuplicateUniqueAmountError, match=r"Duplicate unique amount"):
-        await create_order_service(fake_user_data, 1510000, mock_session, fake_redis, max_retries=3)
+        await create_order_service(
+            fake_user_data,
+            1510000,
+            mock_session,
+            fake_redis,
+            fake_redis_scripts,
+            max_retries=3,
+        )
 
-    # Ensure Redis was never called during fallback failures
-    fake_redis.smove.assert_not_called()
-    fake_redis.sadd.assert_not_called()
+    release_spy.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -471,7 +588,7 @@ async def test_create_transaction_service_success(mock_session):
         "sms_inventory": 25000000,
         "sms_date": "1405.03.12",
         "sms_time": "12:30",
-        "webhook_payload": "valid raw content"
+        "webhook_payload": "valid raw content",
     }
     tx = await create_transaction_service(valid_sms_data, mock_session)
 
@@ -489,7 +606,7 @@ async def test_create_transaction_service_duplicate_integrity_error(mock_session
         "sms_inventory": 25000000,
         "sms_date": "1405.03.12",
         "sms_time": "12:30",
-        "webhook_payload": "valid raw content"
+        "webhook_payload": "valid raw content",
     }
     with pytest.raises(DuplicateSMSTransactionError, match="error_duplicate_transaction"):
         await create_transaction_service(valid_sms_data, mock_session)

@@ -26,7 +26,7 @@ async def token_in_grace_period(redis_client: redis.Redis, jti: str):
     return None
 
 
-class AmountSeeder:
+'''class AmountSeeder:
     all_amount_key = "amounts"
     def __init__(self, redis_client: redis.Redis):
         self.redis = redis_client
@@ -40,9 +40,7 @@ class AmountSeeder:
         for i in range(0, len(amount_range), batch):
             batch_range = amount_range[i: i+batch]
             await self.redis.sadd(self.all_amount_key, *batch_range)
-
-
-
+'''
 
 
 async def test_async_redis_connection():

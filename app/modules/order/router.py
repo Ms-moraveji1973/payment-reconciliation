@@ -23,7 +23,9 @@ from .service import (
     get_all_orders,
     get_order_service,
     parse_sms_transaction,
-    handle_transaction_service
+    handle_transaction_service,
+    AmountSource,
+    _safe_release_redis_amount
 )
 from .exceptions import (
     DuplicateUniqueAmountError,
@@ -40,29 +42,45 @@ config = get_settings()
 
 router = APIRouter(prefix="/orders", tags=["orders"])
 
-@router.post("/create-order",response_model=OrderResponseSchema ,status_code=status.HTTP_201_CREATED)
-async def create_order(order_data:OrderSchema, current_user: Annotated[User, Depends(get_current_user)], session:AsyncSession = Depends(get_db), redis_client: redis.Redis = Depends(get_redis), redis_scripts: RedisScripts = Depends(get_redis_scripts)):
-    try :
-        create_order = await create_order_service(current_user, order_data.amount, session, redis_client, redis_scripts)
-        if not create_order :
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No free amount is available ")
+@router.post("/create-order", response_model=OrderResponseSchema, status_code=status.HTTP_201_CREATED)
+async def create_order(
+    order_data: OrderSchema,
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: AsyncSession = Depends(get_db),
+    redis_client: redis.Redis = Depends(get_redis),
+    redis_scripts: RedisScripts = Depends(get_redis_scripts),
+):
+    created_order = None
+    try:
+        created_order = await create_order_service(
+            current_user, order_data.amount, session, redis_client, redis_scripts
+        )
+        if not created_order:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No free amount is available")
 
         await session.commit()
-        await session.refresh(create_order, attribute_names=['payment_intent'])
-        return create_order
+        await session.refresh(created_order, attribute_names=["payment_intent"])
+        return created_order
+
     except HTTPException:
         raise
     except DuplicateUniqueAmountError:
         await session.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Duplicate unique amount")
-
-    except Exception :
+    except Exception:
         await session.rollback()
+        if created_order is not None and created_order.payment_intent is not None:
+            source = getattr(created_order, "_allocation_source", AmountSource.POSTGRES)
+            await _safe_release_redis_amount(
+                redis_scripts,
+                created_order.payment_intent.exact_amount,
+                source,
+            )
+        log.exception("Failed to create order")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Internal Server Error"
+            detail="Internal Server Error",
         )
-
 
 @router.get("/get-order/{order_id}",response_model=OrderResponseSchema,status_code=status.HTTP_200_OK)
 async def get_order(current_user: Annotated[User, Depends(get_current_user)],order_id:int,session:AsyncSession = Depends(get_db)):

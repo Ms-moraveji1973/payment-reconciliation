@@ -9,6 +9,7 @@ from app.modules.order.queue_manager import MessageQueue, ConsumerGroup, Message
 from app.core.config import get_settings
 from app.modules.order.handlers import handle_payment
 from app.modules.order.exceptions import IgnoreAndAckMessage, CriticalRejectMessage
+from app.db.redis_script import RedisScripts
 from app.core.logger import log
 config = get_settings()
 
@@ -166,11 +167,12 @@ class Worker:
 
 
 async def main():
-    redis_client = redis.Redis(host=config.REDIS_HOST,port=config.REDIS_PORT,db=0, decode_responses=True)
-    queue = MessageQueue(redis_client,stream_name="pending_orders_queue")
-    worker = Worker(queue, group_name='orders_processors', worker_id='worker-1')
-    dependencies_handler = partial(handle_payment, redis_client=redis_client)
-    worker.register_handler("payment",dependencies_handler)
+    redis_client = redis.Redis(host=config.REDIS_HOST, port=config.REDIS_PORT, db=0, decode_responses=True)
+    redis_scripts = RedisScripts(redis_client)
+    queue = MessageQueue(redis_client, stream_name="pending_orders_queue")
+    worker = Worker(queue, group_name="orders_processors", worker_id="worker-1")
+    dependencies_handler = partial(handle_payment, redis_scripts=redis_scripts)
+    worker.register_handler("payment", dependencies_handler)
     try:
         await worker.start()
     except asyncio.CancelledError:

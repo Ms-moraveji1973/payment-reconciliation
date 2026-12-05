@@ -11,6 +11,7 @@ import random
 import re
 import uuid
 # internal
+from app.core.config import get_settings
 from .models import Order, PaymentIntent, OrderStatus, SMSTransaction, OutBoxOrderEvent
 from app.modules.users.models import User
 from app.db.redis_script import RedisScripts
@@ -64,12 +65,10 @@ async def create_order_service(
         log.info(f"unique amount equals : {unique_amount}")
         if not unique_amount:
             try:
-                amounts_count = await redis_client.scard("amounts")
-                free_amounts_count = await redis_client.scard("free_amounts")
-                log.info(f"amounts count: {amounts_count}")
-                log.info(f" free_amounts count: {free_amounts_count}")
+                pending_count = await redis_client.scard(redis_scripts.pending_key)
+                log.info("pending_amounts_exhausted", pending_count=pending_count, base_amount=amount)
             except Exception:
-                log.warning("could not retrieve redis amounts statistics")
+                log.warning("could not retrieve redis pending_amounts statistics")
             return None
 
         source = getattr(unique_amount, "source", AmountSource.REDIS)
@@ -87,6 +86,7 @@ async def create_order_service(
                 )
                 session.add(new_order)
                 await session.flush()
+            setattr(new_order, "_allocation_source", source)
             return new_order
 
         except IntegrityError as exc:
@@ -163,47 +163,47 @@ async def get_pending_orders(session:AsyncSession, limit: int, cursor:int):
         "orders" : formatted_orders
     }
 
-
 async def get_unique_amount(
     session: AsyncSession,
     redis_client: redis.Redis,
     redis_scripts: RedisScripts,
-    base_amount: int | None = None,
+    base_amount: int,
+    window: int | None = None,
 ) -> AllocatedAmount | None:
+    effective_window = window or get_settings().UNIQUE_AMOUNT_WINDOW
     try:
-        given_amount = await redis_scripts.acquire_amount()
-        # given_amount = await redis_client.spop('free_amounts')
-        log.info(f"{given_amount} was taken from free_amounts")
+        given_amount = await redis_scripts.acquire_amount(
+            base_amount=base_amount,
+            window=effective_window,
+        )
         if given_amount is not None:
-            # await redis_client.smove("amounts", 'pending_orders', given_amount)
+            log.info("unique_amount_allocated_redis", exact_amount=given_amount, base_amount=base_amount)
             return AllocatedAmount(int(given_amount), AmountSource.REDIS)
-
-        log.warning("free_amounts is empty : calling fallback")
-
+        log.warning("redis_window_exhausted_falling_back_to_postgres", base_amount=base_amount)
     except RedisError as exc:
         log.warning(f"redis failed ({exc}); falling back to Postgres")
-
-    fallback_amount = await get_unique_amount_from_postgres(session, base_amount=base_amount)
+    fallback_amount = await get_unique_amount_from_postgres(
+        session,
+        base_amount=base_amount,
+        window=effective_window,
+    )
     if fallback_amount is not None:
         return AllocatedAmount(fallback_amount, AmountSource.POSTGRES)
     return None
 
 
-
 async def get_unique_amount_from_postgres(
     session: AsyncSession,
-    base_amount: int | None = None,
-    window: int = 5000
+    base_amount: int,
+    window: int | None = None,
 ) -> int | None:
-    if base_amount is None:
-        start_val, end_val = 1500000, 1550000
-    else:
-        start_val, end_val = base_amount + 1, base_amount + window
+    effective_window = window or get_settings().UNIQUE_AMOUNT_WINDOW
+    start_val, end_val = base_amount + 1, base_amount + effective_window
 
     query = text(
         """
         SELECT candidate_amount
-        FROM generate_series(CAST(:start_val AS integer), CAST(:end_val AS integer)) AS candidate_amount
+        FROM generate_series(CAST(:start_val AS bigint), CAST(:end_val AS bigint)) AS candidate_amount
         WHERE NOT EXISTS (
             SELECT 1
             FROM payment_intent

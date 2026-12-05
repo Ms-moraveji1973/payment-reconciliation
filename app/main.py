@@ -10,7 +10,7 @@ from .modules.admin import router as admin
 
 from .scheduler import setup_scheduler
 from .db.database import test_async_connection, SessionLocal
-from .db.redis_db import test_async_redis_connection, AmountSeeder
+from .db.redis_db import test_async_redis_connection # AmountSeeder
 from .db.redis_script import RedisScripts
 from .core.config import get_settings
 from .modules.order.service import get_all_pending_orders
@@ -23,6 +23,28 @@ config = get_settings()
 async def lifespan(app : FastAPI):
     app.state.redis = redis.Redis(host=config.REDIS_HOST,port=config.REDIS_PORT,db=0, decode_responses=True)
     app.state.redis_scripts = RedisScripts(app.state.redis)
+    pending_key = config.REDIS_PENDING_AMOUNTS_KEY
+    async with SessionLocal() as session:
+        buffer: list[str] = []
+        redis_buffer_size = 1000
+        async for orders in get_all_pending_orders(session):
+            if orders:
+                buffer.extend(str(pi.exact_amount) for pi in orders)
+                if len(buffer) >= redis_buffer_size:
+                    await app.state.redis.sadd(pending_key, *buffer)
+                    buffer.clear()
+        if buffer:
+            await app.state.redis.sadd(pending_key, *buffer)
+            buffer.clear()
+
+    scheduler = setup_scheduler(app.state.redis)
+    scheduler.start()
+
+    yield
+    scheduler.shutdown()
+    await app.state.redis.aclose()
+
+    '''
     # await app.state.redis.delete('amounts')
     amount_seeder = AmountSeeder(app.state.redis)
     await amount_seeder.is_exist_range_amount(1500000, 1550000)
@@ -49,7 +71,7 @@ async def lifespan(app : FastAPI):
     yield
     scheduler.shutdown()
     await app.state.redis.aclose()
-
+    '''
 
 
 

@@ -2,14 +2,18 @@ from pydantic import BaseModel , Field , ConfigDict,field_validator
 from enum import Enum
 from datetime import datetime
 from .models import OrderStatus
+from app.core.config import get_settings
 
 class OrderSchema(BaseModel):
     amount : int = Field(..., gt=0,description="The amount of the order must be grater than 0 :")
     @field_validator("amount")
     @classmethod
-    def validate_amount(cls, v:int) -> int:
-        if v > 1550000 or v < 1500000 :
-            raise ValueError("The amount must be grater than 1500000 and smaller than 1550000")
+    def validate_amount(cls, v: int) -> int:
+        settings = get_settings()
+        if v < settings.MIN_ORDER_AMOUNT or v > settings.MAX_ORDER_AMOUNT:
+            raise ValueError(
+                f"The amount must be between {settings.MIN_ORDER_AMOUNT} and {settings.MAX_ORDER_AMOUNT}"
+            )
         return v
 
 class PaymentIntentResponseSchema(BaseModel):

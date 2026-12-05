@@ -8,8 +8,10 @@ from app.modules.order.exceptions import (
     DuplicatePaymentTransactionError
 )
 from app.core.logger import log as logger
+from redis.exceptions import RedisError
+from app.db.redis_script import RedisScripts
 
-async def handle_payment(message, redis_client):
+async def handle_payment(message, redis_scripts: RedisScripts):
     async with SessionLocal() as session:
         try:
             logger.info(f"the message {message}")
@@ -18,8 +20,11 @@ async def handle_payment(message, redis_client):
             payment, is_new = await process_pending_payment(amount, transaction_id, session)
             await session.commit()
             if is_new:
-                await redis_client.smove("pending_orders","free_amounts",str(amount))
-                logger.info(f" {amount} was moved to | redis free_amount")
+                try:
+                    await redis_scripts.release_amount(int(amount))
+                    logger.info(f"{amount} was released from redis pending_amounts")
+                except RedisError as redis_err:
+                    logger.warning(f"Failed to release {amount} from Redis after commit: {redis_err}")
             else :
                 logger.info(f"Duplicate payment for SMS {transaction_id}. Redis smove skipped.")
 

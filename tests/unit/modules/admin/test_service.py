@@ -1,5 +1,5 @@
 import pytest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 from fastapi import HTTPException
 from sqlalchemy.exc import NoResultFound
 
@@ -35,7 +35,7 @@ async def test_get_current_admin_user_forbidden():
 
 
 @pytest.mark.asyncio
-async def test_handle_pending_payment_success(mock_session, fake_redis):
+async def test_handle_pending_payment_success(mock_session):
     order = Order(id=10, user_id=1, status=OrderStatus.PENDING, amount=1520000)
     payment = PaymentIntent(
         id=20,
@@ -43,35 +43,25 @@ async def test_handle_pending_payment_success(mock_session, fake_redis):
         status=OrderStatus.PENDING,
         base_amount=1520000,
         exact_amount=1520005,
-        order=order
+        order=order,
     )
     mock_result = MagicMock()
     mock_result.scalar_one.return_value = payment
     mock_session.execute.return_value = mock_result
 
-    # Add to pending_orders in fake_redis
-    await fake_redis.sadd("pending_orders", "1520005")
-
     updated = await handle_pending_payment(
         order_id=10,
         payment_id=20,
         session=mock_session,
-        redis_client=fake_redis
     )
 
     assert updated.status == OrderStatus.PAID
     assert updated.order.status == OrderStatus.PAID
     mock_session.flush.assert_awaited_once()
 
-    # Verify moved from pending_orders to free_amounts in redis
-    is_in_pending = await fake_redis.sismember("pending_orders", "1520005")
-    is_in_free = await fake_redis.sismember("free_amounts", "1520005")
-    assert not is_in_pending
-    assert bool(is_in_free)
-
 
 @pytest.mark.asyncio
-async def test_handle_pending_payment_not_found(mock_session, fake_redis):
+async def test_handle_pending_payment_not_found(mock_session):
     mock_result = MagicMock()
     mock_result.scalar_one.side_effect = NoResultFound("No row found")
     mock_session.execute.return_value = mock_result
@@ -81,7 +71,6 @@ async def test_handle_pending_payment_not_found(mock_session, fake_redis):
             order_id=99,
             payment_id=99,
             session=mock_session,
-            redis_client=fake_redis
         )
 
 

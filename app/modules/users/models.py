@@ -60,7 +60,7 @@ class RefreshToken(Base):
         nullable=False,
     )
 
-    family_id: Mapped[uuid] = mapped_column(
+    family_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         nullable=False,
         default=uuid.uuid4,

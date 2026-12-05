@@ -20,6 +20,11 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
     REFRESH_TOKEN_EXPIRE_DAYS: int = 30
 
+    MIN_ORDER_AMOUNT: int = Field(default=10_000, ge=1)
+    MAX_ORDER_AMOUNT: int = Field(default=10_000_000_000, ge=1)
+    UNIQUE_AMOUNT_WINDOW: int = Field(default=500, ge=10, le=5_000)
+    REDIS_PENDING_AMOUNTS_KEY: str = "pending_amounts"
+
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",
         extra="ignore",

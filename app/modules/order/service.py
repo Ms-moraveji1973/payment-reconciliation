@@ -11,8 +11,10 @@ import random
 import re
 import uuid
 # internal
+from app.core.config import get_settings
 from .models import Order, PaymentIntent, OrderStatus, SMSTransaction, OutBoxOrderEvent
 from app.modules.users.models import User
+from app.db.redis_script import RedisScripts
 from app.core.logger import log
 from app.core.exceptions import DatabaseError
 from .queue_manager import MessageQueue
@@ -42,25 +44,31 @@ class AllocatedAmount(int):
         instance.source = source
         return instance
 
+async def _safe_release_redis_amount(redis_scripts: RedisScripts, amount: int, source: AmountSource) -> None:
+    if source != AmountSource.REDIS:
+        return
+    try:
+        await redis_scripts.release_amount(amount)
+    except RedisError as r_err:
+        log.error(f"Failed to compensate redis for amount {amount}: {r_err}")
 
 async def create_order_service(
     user: User,
     amount: int,
     session: AsyncSession,
     redis_client: redis.Redis,
+    redis_scripts: RedisScripts,
     max_retries: int = 3
 ):
     for attempt in range(max_retries):
-        unique_amount = await get_unique_amount(session, redis_client, base_amount=amount)
+        unique_amount = await get_unique_amount(session, redis_client, redis_scripts, base_amount=amount)
         log.info(f"unique amount equals : {unique_amount}")
         if not unique_amount:
             try:
-                amounts_count = await redis_client.scard("amounts")
-                free_amounts_count = await redis_client.scard("free_amounts")
-                log.info(f"amounts count: {amounts_count}")
-                log.info(f" free_amounts count: {free_amounts_count}")
+                pending_count = await redis_client.scard(redis_scripts.pending_key)
+                log.info("pending_amounts_exhausted", pending_count=pending_count, base_amount=amount)
             except Exception:
-                log.warning("could not retrieve redis amounts statistics")
+                log.warning("could not retrieve redis pending_amounts statistics")
             return None
 
         source = getattr(unique_amount, "source", AmountSource.REDIS)
@@ -78,33 +86,25 @@ async def create_order_service(
                 )
                 session.add(new_order)
                 await session.flush()
+            setattr(new_order, "_allocation_source", source)
             return new_order
 
         except IntegrityError as exc:
-            # Compensate only if amount came from Redis
-            if source == AmountSource.REDIS:
-                try:
-                    await redis_client.smove("pending_orders", "amounts", unique_amount)
-                    await redis_client.sadd("free_amounts", unique_amount)
-                except Exception as r_err:
-                    log.error(f"failed to compensate redis: {r_err}")
+            is_price_collision = "idx_pending_price" in str(exc.orig)
+            if is_price_collision:
+                log.warning(
+                    f"Collision on exact_amount {unique_amount} from {source} "
+                    f"(attempt {attempt + 1}/{max_retries})"
+                )
+                if attempt < max_retries - 1:
+                    continue
                 raise DuplicateUniqueAmountError("Duplicate unique amount") from exc
 
-            # PostgreSQL fallback path: retry on collision if attempts remain
-            log.warning(
-                f"Conflict on exact_amount {unique_amount} from postgres fallback (attempt {attempt + 1}/{max_retries})"
-            )
-            if attempt < max_retries - 1:
-                continue
-            raise DuplicateUniqueAmountError("Duplicate unique amount") from exc
+            await _safe_release_redis_amount(redis_scripts, unique_amount, source)
+            raise DatabaseError("Database integrity error occurred") from exc
 
         except Exception as exc:
-            if source == AmountSource.REDIS:
-                try:
-                    await redis_client.smove("pending_orders", "amounts", unique_amount)
-                    await redis_client.sadd("free_amounts", unique_amount)
-                except Exception as r_err:
-                    log.error(f"failed to compensate redis: {r_err}")
+            await _safe_release_redis_amount(redis_scripts, unique_amount, source)
             raise DatabaseError("Database error occurred") from exc
 
     return None
@@ -116,15 +116,6 @@ async def get_order_service(order_id:int,user_id:int,session:AsyncSession):
     result = await session.execute(get_order)
     order = result.scalars().first()
     return order
-
-
-async def delete_order_service(order_id:int,user_id:int,session:AsyncSession):
-    get_order_by_user = select(Order).where(Order.id == order_id , Order.user_id == user_id)
-    result = await session.execute(get_order_by_user)
-    order = result.scalars().first()
-    if not order:
-        raise OrderNotFoundError("Order not found")
-    await session.delete(order)
 
 
 
@@ -172,42 +163,47 @@ async def get_pending_orders(session:AsyncSession, limit: int, cursor:int):
         "orders" : formatted_orders
     }
 
-
 async def get_unique_amount(
     session: AsyncSession,
     redis_client: redis.Redis,
-    base_amount: int | None = None
+    redis_scripts: RedisScripts,
+    base_amount: int,
+    window: int | None = None,
 ) -> AllocatedAmount | None:
+    effective_window = window or get_settings().UNIQUE_AMOUNT_WINDOW
     try:
-        given_amount = await redis_client.spop('free_amounts')
-        log.info(f"{given_amount} was taken from free_amounts")
-        if given_amount:
-            await redis_client.smove("amounts", 'pending_orders', given_amount)
+        given_amount = await redis_scripts.acquire_amount(
+            base_amount=base_amount,
+            window=effective_window,
+        )
+        if given_amount is not None:
+            log.info("unique_amount_allocated_redis", exact_amount=given_amount, base_amount=base_amount)
             return AllocatedAmount(int(given_amount), AmountSource.REDIS)
-    except RedisError:
-        fallback_amount = await get_unique_amount_from_postgres(session, base_amount=base_amount)
-        log.warning("fallback is called ")
-        if fallback_amount is not None:
-            return AllocatedAmount(fallback_amount, AmountSource.POSTGRES)
-        return None
+        log.warning("redis_window_exhausted_falling_back_to_postgres", base_amount=base_amount)
+    except RedisError as exc:
+        log.warning(f"redis failed ({exc}); falling back to Postgres")
+    fallback_amount = await get_unique_amount_from_postgres(
+        session,
+        base_amount=base_amount,
+        window=effective_window,
+    )
+    if fallback_amount is not None:
+        return AllocatedAmount(fallback_amount, AmountSource.POSTGRES)
     return None
-
 
 
 async def get_unique_amount_from_postgres(
     session: AsyncSession,
-    base_amount: int | None = None,
-    window: int = 500
+    base_amount: int,
+    window: int | None = None,
 ) -> int | None:
-    if base_amount is None:
-        start_val, end_val = 1500000, 1550000
-    else:
-        start_val, end_val = base_amount + 1, base_amount + window
+    effective_window = window or get_settings().UNIQUE_AMOUNT_WINDOW
+    start_val, end_val = base_amount + 1, base_amount + effective_window
 
     query = text(
         """
         SELECT candidate_amount
-        FROM generate_series(CAST(:start_val AS integer), CAST(:end_val AS integer)) AS candidate_amount
+        FROM generate_series(CAST(:start_val AS bigint), CAST(:end_val AS bigint)) AS candidate_amount
         WHERE NOT EXISTS (
             SELECT 1
             FROM payment_intent
@@ -238,7 +234,7 @@ async def process_pending_payment(amount:int, sms_transaction_id: int, session: 
         log.info(f"SMS {sms_transaction_id} was already processed for order {already_processed.order_id}. Skipping.")
         return already_processed, False
 
-    stmt = select(PaymentIntent).with_for_update(nowait=False).options(joinedload(PaymentIntent.order, innerjoin=True)).where(PaymentIntent.exact_amount == amount, PaymentIntent.status == OrderStatus.PENDING)
+    stmt = select(PaymentIntent).with_for_update(nowait=False).options(joinedload(PaymentIntent.order, innerjoin=True)).where(PaymentIntent.exact_amount == amount, PaymentIntent.status == OrderStatus.PENDING, ~PaymentIntent.is_expired)
     payment_result = await session.execute(stmt)
     try:
         payment = payment_result.scalar_one()

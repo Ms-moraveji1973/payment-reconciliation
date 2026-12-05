@@ -27,7 +27,7 @@ The result is a fully automated payment confirmation pipeline capable of activat
 ## 📸 System Flow
 
 <p align="center">
-  <img src="./docs/payment-flow.png" width="1000">
+  <img src="./docs/payment_flow.jpeg" width="1000">
 </p>
 
 ---
@@ -61,8 +61,8 @@ graph TD
 
 ## 💡 How It Works (The Core Logic)
 
-When traditional digital payment gateways are unavailable or impractical, businesses often rely on manual peer-to-peer card transfers. 
-  
+When traditional digital payment gateways are unavailable or impractical, businesses often rely on manual peer-to-peer card transfers.
+
 The primary challenge here is reliably identifying which user made a specific payment without manual receipt verification or automated bank webhooks.
 
 ### The Solution: Unique Amount Mapping
@@ -134,7 +134,7 @@ The processing pipeline is built on Redis Streams and Consumer Groups.
 
 - Message acknowledgment
 - Retry strategy
-- Stale message recovery 
+- Stale message recovery
 - Dead Letter Stream (DLQ)
 
 These mechanisms ensure transactions are processed reliably even when workers fail unexpectedly.

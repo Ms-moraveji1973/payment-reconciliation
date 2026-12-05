@@ -14,6 +14,9 @@ from .service import get_current_admin_user, get_dead_letter_queue, handle_pendi
 from .dlq_manager import DeadLetterQueue
 from .schema import PaginatedOrdersResponse
 from app.core.logger import log
+from redis.exceptions import RedisError
+from app.db.redis_db import get_redis_scripts
+from app.db.redis_script import RedisScripts
 
 
 router = APIRouter(prefix='/admin', tags=["admin"])
@@ -45,16 +48,25 @@ async def get_all_users_orders(session: Annotated[AsyncSession, Depends(get_db)]
 
 
 @router.patch('/order/{order_id}/payment/{payment_id}/confirm', status_code=status.HTTP_200_OK)
-async def confirm_payment(order_id: int , payment_id: int, session: Annotated[AsyncSession, Depends(get_db)],current_user: Annotated[User, Depends(get_current_admin_user)], redis_client:Annotated[redis.Redis,Depends(get_redis)]):
-    try :
-        update_payment = await handle_pending_payment(order_id, payment_id, session, redis_client)
+async def confirm_payment(
+    order_id: int,
+    payment_id: int,
+    session: Annotated[AsyncSession, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_admin_user)],
+    redis_scripts: Annotated[RedisScripts, Depends(get_redis_scripts)],
+):
+    try:
+        update_payment = await handle_pending_payment(order_id, payment_id, session)
         await session.commit()
+        try:
+            await redis_scripts.release_amount(update_payment.exact_amount)
+        except RedisError as redis_err:
+            log.warning(f"Failed to release {update_payment.exact_amount} from Redis after admin confirm: {redis_err}")
         return update_payment
     except PaymentIntentNotFoundError as exc:
         await session.rollback()
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
-
     except Exception:
         await session.rollback()
-        log.error("Unexpected error in payment")
+        log.exception("Unexpected error in payment confirmation")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)

@@ -156,7 +156,13 @@ async def test_outbox_relay_batch_mixed_updates(db_session, real_redis):
     New batch update mechanism (process_outbox_updates) correctly partitions
     published events and error events in a single batch transaction.
     """
-    # 1. Arrange: 2 valid events and 1 invalid event
+    # 1. Arrange: 1 historical published event + 2 valid pending events + 1 invalid event
+    event_historical = OutBoxOrderEvent(
+        status=EventStatus.PUBLISHED,
+        data={"amount": 900000, "trace_id": "tx_hist_0", "type": "payment"},
+        retry_count=0,
+        last_error=None,
+    )
     event_valid_1 = OutBoxOrderEvent(
         status=EventStatus.PENDING,
         data={"amount": 1000000, "trace_id": "tx_batch_1", "type": "payment"},
@@ -172,17 +178,21 @@ async def test_outbox_relay_batch_mixed_updates(db_session, real_redis):
         data={"amount": 2000000, "trace_id": "tx_batch_3", "type": "payment"},
         retry_count=0
     )
-    db_session.add_all([event_valid_1, event_invalid, event_valid_2])
+    db_session.add_all([event_historical, event_valid_1, event_invalid, event_valid_2])
     await db_session.commit()
 
     # 2. Act
     processed_count = await process_outbox_event(real_redis)
 
-    # 3. Assert (PostgreSQL): Correct statuses per event
+    # 3. Assert (PostgreSQL): Correct statuses per event and untouched historical row
     assert processed_count == 3
+    await db_session.refresh(event_historical)
     await db_session.refresh(event_valid_1)
     await db_session.refresh(event_invalid)
     await db_session.refresh(event_valid_2)
+
+    assert event_historical.status == EventStatus.PUBLISHED
+    assert event_historical.last_error is None
 
     assert event_valid_1.status == EventStatus.PUBLISHED
     assert event_valid_1.locked_at is None

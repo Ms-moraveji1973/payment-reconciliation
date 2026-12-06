@@ -1,0 +1,3 @@
+Method,Name,Error,Occurrences,First Seen,Last Seen
+GET,/orders/get-order/{id} [e2e],CatchResponseError('get-order HTTP 500'),216,2026-12-05T23:56:49Z,2026-12-05T23:57:08Z
+POST,/orders/create-order [e2e],"CatchResponseError('create-order HTTP 409: {""detail"":""No free amount is available""}')",451,2026-12-05T23:56:34Z,2026-12-05T23:57:08Z

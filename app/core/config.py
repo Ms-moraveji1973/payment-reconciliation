@@ -22,7 +22,7 @@ class Settings(BaseSettings):
 
     MIN_ORDER_AMOUNT: int = Field(default=10_000, ge=1)
     MAX_ORDER_AMOUNT: int = Field(default=10_000_000_000, ge=1)
-    UNIQUE_AMOUNT_WINDOW: int = Field(default=500, ge=10, le=5_000)
+    UNIQUE_AMOUNT_WINDOW: int = Field(default=5000, ge=10, le=7_000)
     REDIS_PENDING_AMOUNTS_KEY: str = "pending_amounts"
 
     model_config = SettingsConfigDict(

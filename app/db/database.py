@@ -1,15 +1,17 @@
 from sqlalchemy import text
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from typing_extensions import Annotated
 from sqlalchemy.ext.asyncio import (
     create_async_engine,
     async_sessionmaker,
     AsyncSession )
-
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, AbstractAsyncContextManager
 
 from ..core.config import get_settings
+
 config = get_settings()
+SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
+
 def get_database():
     setting = get_settings()
     return setting.DATABASE_URL
@@ -36,6 +38,9 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
     async with SessionLocal() as session:
         yield session
 
+
+def get_session_factory() -> SessionFactory:
+    return get_session
 
 async def test_async_connection() -> bool:
     try:

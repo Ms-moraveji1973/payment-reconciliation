@@ -11,6 +11,8 @@ from .exceptions import (
     UserAlreadyExistsError,
     UsernameAlreadyExistsError,
     RefreshTokenAlreadyExistsError,
+    InvalidCredentialsError,
+    RefreshTokenConflictError
 )
 
 from .schema import (UserTelegramSchema, UserTelegramResponseSchema,
@@ -29,6 +31,7 @@ from .service import (create_telegram_user_service,
                       get_refresh_token,
                       revoke_refresh_token,
                       revoke_family_token,
+                      AuthService
                       )
 
 from .security import (create_access_token,
@@ -42,7 +45,7 @@ from .security import (create_access_token,
 from .models import User
 from app.db.redis_db import get_redis, add_token_to_grace_period, token_in_grace_period
 from app.core.config import get_settings
-from app.db.database import get_db
+from app.db.database import get_db, get_session_factory, SessionFactory
 from app.core.logger import log
 
 
@@ -71,34 +74,28 @@ async def register_user(user : UserRegisterSchema, session : AsyncSession = Depe
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Username already exists")
 
 
-@router.post("/login",response_model=TokenResponse,status_code=status.HTTP_200_OK)
-async def login_user(form_data : Annotated[OAuth2PasswordRequestForm,Depends()], session:AsyncSession = Depends(get_db)):
-    user = await authenticate_user(session, form_data.username, form_data.password)
-    if not user :
+def get_auth_service(session_factory: Annotated[SessionFactory, Depends(get_session_factory)]) -> AuthService:
+    return AuthService(session_factory=session_factory)
+
+
+@router.post("/login", response_model=TokenResponse, status_code=status.HTTP_200_OK)
+async def login_user(
+    form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
+    auth_service: Annotated[AuthService, Depends(get_auth_service)],
+):
+    try:
+        return await auth_service.login(form_data.username, form_data.password)
+    except InvalidCredentialsError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect username or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    a_expires_delta = timedelta(minutes=get_settings().ACCESS_TOKEN_EXPIRE_MINUTES)
-    access_token = create_access_token(data={"sub": user.username},expires_delta=a_expires_delta)
-
-    jti = generate_refresh_token_string()
-    rt_expires_delta = timedelta(days=get_settings().REFRESH_TOKEN_EXPIRE_DAYS)
-    rt_expires_date = datetime.now(timezone.utc) + rt_expires_delta
-    refresh_token = create_refresh_token(user.username, jti, rt_expires_delta)
-    refresh_token_record = await create_refresh_token_record_service(session, user.id, jti, rt_expires_date)
-    if not refresh_token_record:
-        await session.rollback()
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Refresh token already exists")
-    try :
-        await session.commit()
-    except (IntegrityError, RefreshTokenAlreadyExistsError):
-        await session.rollback()
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Refresh token already exists")
-
-    return {"access_token" : access_token, "refresh_token" : refresh_token, "token_type" : "bearer"}
-
+    except RefreshTokenConflictError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Refresh token already exists",
+        )
 
 @router.get("/me", response_model=UserResponseSchema,status_code=status.HTTP_200_OK)
 async def read_users_me(

@@ -7,13 +7,26 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import RefreshToken, User
-from .schema import UserTelegramSchema
+from .schema import UserTelegramSchema, UserAuthDTO
+from app.db.database import SessionFactory
+from app.core.config import get_settings
 from .exceptions import (
     UserAlreadyExistsError,
     UsernameAlreadyExistsError,
     TokenRevocationError,
+    InvalidCredentialsError,
+    RefreshTokenConflictError,
+    RefreshTokenAlreadyExistsError
 )
 
+from .security import (create_access_token,
+                       authenticate_user,
+                       get_current_user,
+                       generate_refresh_token_string,
+                       create_refresh_token,
+                       decode_refresh_token,
+                       verify_password
+                       )
 
 async def create_telegram_user_service(user_data:UserTelegramSchema,session:AsyncSession) -> User:
     user = User(telegram_id=user_data.telegram_id,username=user_data.username,name=user_data.name)
@@ -43,11 +56,18 @@ async def register_user_service(username:str, password:str, name:str, session:As
     return new_user
 
 
-async def get_user_by_username(username:str,session:AsyncSession) -> User | None:
+async def get_user_by_username(username:str,session:AsyncSession) -> UserAuthDTO | None:
     stmt = select(User).where(User.username == username)
     result = await session.execute(stmt)
     user = result.scalar_one_or_none()
-    return user
+    if user is None:
+        return None
+    print(user)
+    return UserAuthDTO(
+        id=user.id,
+        username=user.username,
+        hashed_password=user.hashed_password
+    )
 
 
 async def get_all_users(cursor: Optional[int], limit: int, session: AsyncSession) -> tuple[list[User],Optional[int],bool]:
@@ -117,3 +137,69 @@ async def revoke_all_tokens(session : AsyncSession, user_id : int):
     except IntegrityError as exc:
         raise TokenRevocationError("Error at deleting all refresh tokens") from exc
     return result
+
+
+
+class AuthService:
+    def __init__(self, session_factory: SessionFactory) -> None:
+        self._session_factory = session_factory
+
+    async def _get_user_auth(
+        self, session: AsyncSession, username: str
+    ) -> UserAuthDTO | None:
+        stmt = select(User.id, User.username, User.hashed_password).where(
+            User.username == username
+        )
+        result = await session.execute(stmt)
+        row = result.one_or_none()
+        if row is None:
+            return None
+        return UserAuthDTO(
+            id=row.id,
+            username=row.username,
+            hashed_password=row.hashed_password,
+        )
+
+    async def login(self, username: str, password: str) -> dict[str, str]:
+        async with self._session_factory() as session:
+            user = await self._get_user_auth(session, username)
+
+        if not user:
+            raise InvalidCredentialsError()
+
+        is_valid = await run_in_threadpool(
+            verify_password, password, user.hashed_password
+        )
+        if not is_valid:
+            raise InvalidCredentialsError()
+
+        settings = get_settings()
+        a_expires_delta = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+        access_token = create_access_token(
+            data={"sub": user.username},
+            expires_delta=a_expires_delta,
+        )
+
+        jti = generate_refresh_token_string()
+        rt_expires_delta = timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+        rt_expires_date = datetime.now(timezone.utc) + rt_expires_delta
+        refresh_token = create_refresh_token(user.username, jti, rt_expires_delta)
+
+        async with self._session_factory() as session:
+            refresh_token_record = await create_refresh_token_record_service(
+                session, user.id, jti, rt_expires_date
+            )
+            if not refresh_token_record:
+                await session.rollback()
+                raise RefreshTokenConflictError()
+            try:
+                await session.commit()
+            except (IntegrityError, RefreshTokenAlreadyExistsError) as exc:
+                await session.rollback()
+                raise RefreshTokenConflictError() from exc
+
+        return {
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "token_type": "bearer",
+        }

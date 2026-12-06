@@ -1,0 +1,79 @@
+# Benchmark override for docker-compose.yml.
+# Total resource budget across all 6 services: 4.00 CPUs / 4096 MiB RAM.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.bench.yml up -d --build
+#   docker compose -f docker-compose.yml -f docker-compose.bench.yml exec backend alembic upgrade head
+#
+# Direct API target (bypasses Nginx single-IP rate limit): http://127.0.0.1:8000
+# Edge proxy target (enforces Nginx 10r/m rate limit):      http://127.0.0.1:80
+
+x-app-bench-common: &app-bench-common
+  env_file:
+    - .env
+  environment:
+    DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    REDIS_HOST: redis
+    REDIS_PORT: "6379"
+  volumes:
+    - ./app:/app/app:ro
+    - ./alembic:/app/alembic:ro
+
+services:
+  postgres:
+    cpus: "1.50"
+    mem_limit: 1536m
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - postgres_bench_data:/var/lib/postgresql
+
+  redis:
+    cpus: "0.50"
+    mem_limit: 512m
+    ports:
+      - "127.0.0.1:6380:6379"
+
+  migrate:
+    <<: *app-bench-common
+    image: payment-app:latest
+    pull_policy: never
+    container_name: payment_migrate_docker
+    command: alembic upgrade head
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  backend:
+    <<: *app-bench-common
+    cpus: "1.00"
+    mem_limit: 768m
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    <<: *app-bench-common
+    cpus: "0.50"
+    mem_limit: 512m
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  outbox-relay:
+    <<: *app-bench-common
+    cpus: "0.25"
+    mem_limit: 512m
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  nginx:
+    cpus: "0.25"
+    mem_limit: 256m
+
+volumes:
+  postgres_bench_data:

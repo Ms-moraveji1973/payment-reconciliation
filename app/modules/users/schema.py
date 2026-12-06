@@ -1,4 +1,5 @@
 from pydantic import BaseModel, Field, field_validator, ConfigDict
+from dataclasses import dataclass
 from typing import Optional
 from datetime import datetime
 from .models import User
@@ -97,3 +98,10 @@ class CursorResponse(BaseModel, Generic[T]):
     items: List[T]
     next_cursor: Optional[int]
     has_more: bool
+
+
+@dataclass(frozen=True, slots=True)
+class UserAuthDTO:
+    id: int
+    username: str
+    hashed_password: str

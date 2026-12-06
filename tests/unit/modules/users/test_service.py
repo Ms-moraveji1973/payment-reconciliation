@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import pytest
 import uuid
 from datetime import datetime, timezone, timedelta
@@ -5,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 from sqlalchemy.exc import IntegrityError
 
 from app.modules.users.service import (
+    AuthService,
     create_telegram_user_service,
     get_user_by_telegram_id,
     register_user_service,
@@ -17,12 +19,13 @@ from app.modules.users.service import (
     revoke_family_token,
     revoke_all_tokens,
 )
-from app.modules.users.schema import UserTelegramSchema
+from app.modules.users.schema import UserAuthDTO, UserTelegramSchema
 from app.modules.users.models import User, RefreshToken
 from app.modules.users.exceptions import (
     UserAlreadyExistsError,
     UsernameAlreadyExistsError,
     TokenRevocationError,
+    RefreshTokenConflictError,
 )
 
 
@@ -90,13 +93,17 @@ async def test_register_user_service_duplicate_username(mock_session):
 
 @pytest.mark.asyncio
 async def test_get_user_by_username(mock_session):
-    fake_user = User(id=5, username="john_doe", name="John")
+    fake_user = User(id=5, username="john_doe", name="John", hashed_password="hashed_pw")
     mock_result = MagicMock()
     mock_result.scalar_one_or_none.return_value = fake_user
     mock_session.execute.return_value = mock_result
 
     user = await get_user_by_username("john_doe", mock_session)
-    assert user == fake_user
+    assert user == UserAuthDTO(
+        id=5,
+        username="john_doe",
+        hashed_password="hashed_pw",
+    )
 
 
 @pytest.mark.asyncio
@@ -216,3 +223,33 @@ async def test_revoke_all_tokens_success_and_error(mock_session):
     mock_session.flush.side_effect = IntegrityError("stmt", "params", Exception("DB err"))
     with pytest.raises(TokenRevocationError, match="Error at deleting all refresh tokens"):
         await revoke_all_tokens(mock_session, user_id=12)
+
+
+@pytest.mark.asyncio
+async def test_auth_service_login_commit_integrity_error(mocker):
+    read_session = AsyncMock()
+    write_session = AsyncMock()
+    sessions = iter([read_session, write_session])
+
+    @asynccontextmanager
+    async def session_factory():
+        yield next(sessions)
+
+    auth_dto = UserAuthDTO(id=1, username="test_login", hashed_password="hashed_pw")
+    mocker.patch.object(AuthService, "_get_user_auth", new_callable=AsyncMock, return_value=auth_dto)
+    mocker.patch("app.modules.users.service.verify_password", return_value=True)
+    mocker.patch("app.modules.users.service.create_access_token", return_value="fake_access_token")
+    mocker.patch("app.modules.users.service.generate_refresh_token_string", return_value="fake_jti")
+    mocker.patch("app.modules.users.service.create_refresh_token", return_value="fake_refresh_token")
+    mocker.patch(
+        "app.modules.users.service.create_refresh_token_record_service",
+        new_callable=AsyncMock,
+        return_value=MagicMock(),
+    )
+    write_session.commit.side_effect = IntegrityError("stmt", "params", Exception("Duplicate token"))
+
+    service = AuthService(session_factory=session_factory)
+    with pytest.raises(RefreshTokenConflictError):
+        await service.login("test_login", "secret")
+
+    write_session.rollback.assert_awaited_once()

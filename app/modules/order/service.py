@@ -111,11 +111,15 @@ async def create_order_service(
 
 
 
-async def get_order_service(order_id:int,user_id:int,session:AsyncSession):
-    get_order = select(Order).where(Order.id == order_id , Order.user_id == user_id)
-    result = await session.execute(get_order)
-    order = result.scalars().first()
-    return order
+async def get_order_service(order_id: int, user_id: int, session: AsyncSession) -> Order | None:
+    """Fetch a user's order with its payment intent eagerly loaded for async serialization."""
+    stmt = (
+        select(Order)
+        .options(joinedload(Order.payment_intent))
+        .where(Order.id == order_id, Order.user_id == user_id)
+    )
+    result = await session.execute(stmt)
+    return result.scalars().first()
 
 
 

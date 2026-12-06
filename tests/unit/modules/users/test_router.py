@@ -3,7 +3,6 @@
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 from fastapi import HTTPException, status
-from sqlalchemy.exc import IntegrityError
 
 from app.modules.users.router import (
     create_telegram_user,
@@ -17,9 +16,9 @@ from app.modules.users.schema import (
 from app.modules.users.exceptions import (
     UserAlreadyExistsError,
     UsernameAlreadyExistsError,
-    RefreshTokenAlreadyExistsError,
+    InvalidCredentialsError,
+    RefreshTokenConflictError,
 )
-from app.modules.users.models import User
 
 
 @pytest.mark.asyncio
@@ -57,23 +56,34 @@ async def test_register_user_duplicate_username_conflict(mocker, mock_session):
 
 
 @pytest.mark.asyncio
-async def test_login_user_commit_integrity_error(mocker, mock_session):
-    fake_user = User(id=1, username="test_login", hashed_password="hashed_pw")
+async def test_login_user_refresh_token_conflict():
     form_data = MagicMock()
     form_data.username = "test_login"
     form_data.password = "secret"
 
-    mocker.patch("app.modules.users.router.authenticate_user", new_callable=AsyncMock, return_value=fake_user)
-    mocker.patch("app.modules.users.router.create_access_token", return_value="fake_access_token")
-    mocker.patch("app.modules.users.router.generate_refresh_token_string", return_value="fake_jti")
-    mocker.patch("app.modules.users.router.create_refresh_token", return_value="fake_refresh_token")
-    mocker.patch("app.modules.users.router.create_refresh_token_record_service", new_callable=AsyncMock, return_value=MagicMock())
-
-    mock_session.commit.side_effect = IntegrityError("stmt", "params", Exception("Duplicate token constraint"))
+    mock_auth_service = MagicMock()
+    mock_auth_service.login = AsyncMock(side_effect=RefreshTokenConflictError("Refresh token conflict"))
 
     with pytest.raises(HTTPException) as exc_info:
-        await login_user(form_data=form_data, session=mock_session)
+        await login_user(form_data=form_data, auth_service=mock_auth_service)
 
     assert exc_info.value.status_code == status.HTTP_409_CONFLICT
     assert exc_info.value.detail == "Refresh token already exists"
-    mock_session.rollback.assert_awaited_once()
+    mock_auth_service.login.assert_awaited_once_with("test_login", "secret")
+
+
+@pytest.mark.asyncio
+async def test_login_user_invalid_credentials():
+    form_data = MagicMock()
+    form_data.username = "test_login"
+    form_data.password = "wrong_secret"
+
+    mock_auth_service = MagicMock()
+    mock_auth_service.login = AsyncMock(side_effect=InvalidCredentialsError("Invalid credentials"))
+
+    with pytest.raises(HTTPException) as exc_info:
+        await login_user(form_data=form_data, auth_service=mock_auth_service)
+
+    assert exc_info.value.status_code == status.HTTP_401_UNAUTHORIZED
+    assert exc_info.value.detail == "Incorrect username or password"
+    mock_auth_service.login.assert_awaited_once_with("test_login", "wrong_secret")

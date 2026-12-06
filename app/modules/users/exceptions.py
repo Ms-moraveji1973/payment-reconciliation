@@ -4,6 +4,8 @@ from app.core.exceptions import (
     DomainException,
     EntityAlreadyExistsError,
     EntityNotFoundError,
+    AuthenticationError,
+    ConflictError
 )
 
 
@@ -40,3 +42,11 @@ class TokenRevocationError(DomainException):
 
     def __init__(self, message: str = "Error revoking token"):
         super().__init__(message)
+
+
+class InvalidCredentialsError(AuthenticationError):
+    default_message = "Incorrect username or password"
+
+
+class RefreshTokenConflictError(ConflictError):
+    default_message = "Refresh token already exists"

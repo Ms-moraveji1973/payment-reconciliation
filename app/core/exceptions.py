@@ -25,6 +25,11 @@ class EntityNotFoundError(DomainException):
     """Raised when an expected domain entity/resource does not exist."""
     pass
 
+class ConflictError(DomainException):
+    pass
+
+class AuthenticationError(DomainException):
+    pass
 
 class EntityAlreadyExistsError(DomainException):
     """Raised when an entity or resource already exists violating uniqueness constraints."""

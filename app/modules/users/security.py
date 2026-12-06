@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import secrets
 
 from app.core.config import get_settings
-from app.db.database import get_db
+from app.db.database import get_db, get_session
 from .schema import TokenData, TokenResponse
 from .models import User
 
@@ -91,9 +91,11 @@ async def get_current_user(token: Annotated[str,Depends(oauth2_scheme)],db:Async
         username : str = payload.get("sub")
         if username is None:
             raise credentials_exception
+        print("-------- username -------",username)
         token_data = TokenData(username=username)
     except InvalidTokenError :
         raise credentials_exception
+    print("-------- username -------",token_data.username)
     user = await get_user_by_username(token_data.username,db)
     if user is None:
         raise credentials_exception

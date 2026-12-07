@@ -16,6 +16,7 @@ from app.modules.order.service import (
     create_order_service,
     create_outbox_event_service,
     create_transaction_service,
+    delete_order_service,
     get_all_orders,
     get_order_service,
     get_pending_orders,
@@ -31,6 +32,8 @@ from app.modules.order.exceptions import (
     DuplicateSMSTransactionError,
     DuplicateUniqueAmountError,
     InvalidSMSDataError,
+    OrderCannotBeDeletedError,
+    OrderNotFoundError,
     PaymentIntentNotFoundError,
 )
 
@@ -515,6 +518,7 @@ async def test_process_pending_payment_multiple_results_found(mock_session):
 async def test_process_pending_payment_success(mock_session):
     payment = MagicMock()
     payment.status = OrderStatus.PENDING
+    payment.is_expired = False
     payment.order = MagicMock()
     payment.order.status = OrderStatus.PENDING
 
@@ -610,3 +614,75 @@ async def test_create_transaction_service_duplicate_integrity_error(mock_session
     }
     with pytest.raises(DuplicateSMSTransactionError, match="error_duplicate_transaction"):
         await create_transaction_service(valid_sms_data, mock_session)
+
+
+@pytest.mark.asyncio
+async def test_process_pending_payment_expired_moves_to_reviewed(mock_session):
+    payment = MagicMock()
+    payment.status = OrderStatus.PENDING
+    payment.is_expired = True
+    payment.order = MagicMock()
+    payment.order.status = OrderStatus.PENDING
+
+    existing_result = MagicMock()
+    existing_result.scalar_one_or_none.return_value = None
+
+    payment_result = MagicMock()
+    payment_result.scalar_one.return_value = payment
+
+    mock_session.execute.side_effect = [existing_result, payment_result]
+
+    result_payment, is_new = await process_pending_payment(1520000, sms_transaction_id=88, session=mock_session)
+    assert is_new is True
+    assert result_payment.status == OrderStatus.REVIEWED
+    assert result_payment.order.status == OrderStatus.REVIEWED
+    assert result_payment.sms_transaction_id == 88
+    mock_session.flush.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_delete_order_service_pending_cancels_and_attaches_released_amount(mock_session):
+    order = MagicMock()
+    order.status = OrderStatus.PENDING
+    payment = MagicMock()
+    payment.status = OrderStatus.PENDING
+    payment.exact_amount = 1520000
+    payment.order = order
+
+    result = MagicMock()
+    result.scalar_one_or_none.return_value = payment
+    mock_session.execute.return_value = result
+
+    cancelled_order = await delete_order_service(order_id=10, user_id=2, session=mock_session)
+    assert cancelled_order is order
+    assert payment.status == OrderStatus.FAILED
+    assert order.status == OrderStatus.FAILED
+    assert getattr(cancelled_order, "_released_amount") == 1520000
+    mock_session.flush.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [OrderStatus.PAID, OrderStatus.REVIEWED, OrderStatus.EXPIRED])
+async def test_delete_order_service_disallowed_status_raises_conflict(mock_session, status):
+    payment = MagicMock()
+    payment.status = status
+    payment.order = MagicMock()
+
+    result = MagicMock()
+    result.scalar_one_or_none.return_value = payment
+    mock_session.execute.return_value = result
+
+    with pytest.raises(OrderCannotBeDeletedError):
+        await delete_order_service(order_id=10, user_id=2, session=mock_session)
+    mock_session.flush.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_delete_order_service_not_found_raises(mock_session):
+    result = MagicMock()
+    result.scalar_one_or_none.return_value = None
+    mock_session.execute.return_value = result
+
+    with pytest.raises(OrderNotFoundError, match="Order not found"):
+        await delete_order_service(order_id=10, user_id=2, session=mock_session)
+    mock_session.flush.assert_not_awaited()

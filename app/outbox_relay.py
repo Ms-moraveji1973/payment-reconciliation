@@ -6,7 +6,7 @@ import app.db.models
 from app.core.config import get_settings
 from app.core.logger import log
 from app.db.database import engine
-from app.modules.order.tasks import process_outbox_event
+from app.modules.order.tasks import process_outbox_event, expire_stale_payment_intents
 
 
 class OutboxRelay:
@@ -46,6 +46,35 @@ class OutboxRelay:
                 pass
         log.info("Outbox relay stopped")
 
+    async def run_expiration_loop(
+        self,
+        interval_seconds: float = 60.0,
+        batch_size: int = 500,
+    ) -> None:
+        log.info(
+            "Expiration reaper started",
+            batch_size=batch_size,
+            interval_seconds=interval_seconds,
+        )
+        while not self._stop_event.is_set():
+            try:
+                expired = await expire_stale_payment_intents(
+                    self.redis,
+                    batch_size=batch_size,
+                )
+                if expired >= batch_size:
+                    continue
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.exception("Expiration cycle failed", error=str(exc))
+
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=interval_seconds)
+            except asyncio.TimeoutError:
+                pass
+        log.info("Expiration reaper stopped")
+
     def stop(self) -> None:
         self._stop_event.set()
 
@@ -65,7 +94,10 @@ async def main() -> None:
         loop.add_signal_handler(sig, relay.stop)
 
     try:
-        await relay.run()
+        await asyncio.gather(
+            relay.run(),
+            relay.run_expiration_loop(interval_seconds=60.0),
+        )
     finally:
         await redis_client.aclose()
         await engine.dispose()

@@ -38,7 +38,7 @@ async def handle_pending_payment(order_id: int, payment_id: int, session: AsyncS
         .where(
             PaymentIntent.id == payment_id,
             PaymentIntent.order_id == order_id,
-            PaymentIntent.status.in_([OrderStatus.PENDING, OrderStatus.FAILED]),
+            PaymentIntent.status.in_([OrderStatus.PENDING, OrderStatus.FAILED, OrderStatus.REVIEWED,]),
         )
     )
     payment_result = await session.execute(stmt)

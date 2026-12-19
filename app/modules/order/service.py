@@ -3,7 +3,7 @@ from typing import Annotated
 from enum import Enum
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError, MultipleResultsFound, NoResultFound
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import contains_eager, joinedload
 import redis.asyncio as redis
 from redis.exceptions import RedisError
 from sqlalchemy import select, text
@@ -27,7 +27,8 @@ from .exceptions import (
     InvalidSMSDataError,
     DuplicateSMSTransactionError,
     DuplicateOutboxEventError,
-    DuplicatePaymentTransactionError
+    DuplicatePaymentTransactionError,
+    OrderCannotBeDeletedError
 )
 
 
@@ -238,15 +239,21 @@ async def process_pending_payment(amount:int, sms_transaction_id: int, session: 
         log.info(f"SMS {sms_transaction_id} was already processed for order {already_processed.order_id}. Skipping.")
         return already_processed, False
 
-    stmt = select(PaymentIntent).with_for_update(nowait=False).options(joinedload(PaymentIntent.order, innerjoin=True)).where(PaymentIntent.exact_amount == amount, PaymentIntent.status == OrderStatus.PENDING, ~PaymentIntent.is_expired)
+    stmt = select(PaymentIntent).with_for_update(nowait=False).options(joinedload(PaymentIntent.order, innerjoin=True)).where(PaymentIntent.exact_amount == amount, PaymentIntent.status == OrderStatus.PENDING)
     payment_result = await session.execute(stmt)
     try:
         payment = payment_result.scalar_one()
-        payment.status = OrderStatus.PAID
-        payment.order.status = OrderStatus.PAID
+        target_status = OrderStatus.REVIEWED if payment.is_expired else OrderStatus.PAID
+        payment.status = target_status
+        payment.order.status = target_status
         payment.sms_transaction_id = sms_transaction_id
         await session.flush()
-        log.info("the transaction amount has been found and changed the status to PAID",status="transaction_found")
+        log.info(
+            "Processed pending payment intent",
+            order_id=payment.order_id,
+            status=target_status.value,
+            sms_transaction_id=sms_transaction_id,
+        )
         return payment, True
 
     except NoResultFound as exc:
@@ -326,7 +333,38 @@ async def handle_transaction_service(sms_data: dict, session:AsyncSession, redis
         raise DatabaseError("database_error") from exc
 
 
+async def delete_order_service(
+    order_id: int,
+    user_id: int,
+    session: AsyncSession,
+) -> Order:
+    stmt = (
+        select(PaymentIntent)
+        .join(PaymentIntent.order)
+        .options(contains_eager(PaymentIntent.order))
+        .where(Order.id == order_id, Order.user_id == user_id)
+        .with_for_update(nowait=False)
+    )
+    result = await session.execute(stmt)
+    payment_intent = result.scalar_one_or_none()
 
+    if payment_intent is None:
+        raise OrderNotFoundError("Order not found")
+
+    if payment_intent.status in (OrderStatus.PAID, OrderStatus.REVIEWED):
+        raise OrderCannotBeDeletedError("Paid or under-review orders cannot be deleted")
+
+    if payment_intent.status != OrderStatus.PENDING:
+        raise OrderCannotBeDeletedError(
+            f"Order in {payment_intent.status.value} status cannot be cancelled"
+        )
+
+    payment_intent.status = OrderStatus.FAILED
+    payment_intent.order.status = OrderStatus.FAILED
+    await session.flush()
+
+    setattr(payment_intent.order, "_released_amount", int(payment_intent.exact_amount))
+    return payment_intent.order
 
 def parse_sms_transaction(content: str):
     persian_to_eng = str.maketrans('۰۱۲۳۴۵۶۷۸۹', '0123456789')

@@ -25,7 +25,8 @@ from .service import (
     parse_sms_transaction,
     handle_transaction_service,
     AmountSource,
-    _safe_release_redis_amount
+    _safe_release_redis_amount,
+    delete_order_service
 )
 from .exceptions import (
     DuplicateUniqueAmountError,
@@ -33,6 +34,7 @@ from .exceptions import (
     DuplicateSMSTransactionError,
     InvalidSMSDataError,
     DuplicateOutboxEventError,
+    OrderCannotBeDeletedError
 )
 
 from app.modules.users.security import oauth2_scheme
@@ -126,3 +128,36 @@ async def receive_transaction(sms_transaction:SmsWebhookPayload, token:Annotated
             raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Internal Error")
     else:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="The TOKEN is invalid")
+
+
+
+@router.delete("/delete-order/{order_id}", response_model=OrderResponseSchema, status_code=status.HTTP_200_OK)
+async def delete_order(
+    order_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    session: AsyncSession = Depends(get_db),
+    redis_scripts: RedisScripts = Depends(get_redis_scripts),
+):
+    try:
+        cancelled_order = await delete_order_service(order_id, current_user.id, session)
+        released_amount = getattr(cancelled_order, "_released_amount", None)
+        await session.commit()
+        await session.refresh(cancelled_order, attribute_names=["payment_intent"])
+    except OrderNotFoundError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except OrderCannotBeDeletedError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except Exception:
+        await session.rollback()
+        log.exception("Failed to cancel order", order_id=order_id, user_id=current_user.id)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Internal Server Error",
+        )
+
+    if released_amount is not None:
+        await _safe_release_redis_amount(redis_scripts, released_amount, AmountSource.REDIS)
+
+    return cancelled_order

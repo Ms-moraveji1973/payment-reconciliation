@@ -6,6 +6,7 @@ SMS webhook transactions, outbox events, and worker task control.
 
 from app.core.exceptions import (
     AppException,
+    ConflictError,
     DomainException,
     EntityNotFoundError,
     EntityAlreadyExistsError,
@@ -22,6 +23,13 @@ class OrderNotFoundError(EntityNotFoundError):
     """Raised when an order cannot be found for the given ID and/or user."""
 
     def __init__(self, message: str = "Order not found"):
+        super().__init__(message)
+
+
+class OrderCannotBeDeletedError(ConflictError):
+    """Raised when a finalized, paid, or under-review order cannot be cancelled."""
+
+    def __init__(self, message: str = "Order cannot be cancelled in its current status"):
         super().__init__(message)
 
 

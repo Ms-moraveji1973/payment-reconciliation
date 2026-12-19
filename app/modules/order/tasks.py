@@ -3,7 +3,7 @@ from typing import Any
 
 import redis.asyncio as redis
 from redis.exceptions import RedisError
-from sqlalchemy import bindparam, select, update
+from sqlalchemy import bindparam, select, update, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logger import log
@@ -11,6 +11,7 @@ from app.db.database import get_session
 from .exceptions import InvalidOutboxPayload
 from .models import EventStatus, OutBoxOrderEvent
 from .queue_manager import MessageQueue
+from app.core.config import get_settings
 
 MAX_OUTBOX_RETRIES = 5
 LOCK_TIMEOUT_MINUTES = 5
@@ -328,3 +329,58 @@ async def process_outbox_event(redis_client: redis.Redis, batch_size: int = 200,
         await process_outbox_updates(session, updates)
 
     return len(events)
+
+
+async def expire_stale_payment_intents(
+    redis_client: redis.Redis,
+    batch_size: int = 500,
+) -> int:
+    """Expire overdue PENDING payment intents and release their Redis reservations."""
+    stmt = text(
+        """
+        WITH expired_cte AS (
+            SELECT id, order_id, exact_amount
+            FROM payment_intent
+            WHERE status = 'PENDING'
+              AND expired_at <= NOW()
+            ORDER BY expired_at ASC
+            LIMIT :batch_size
+            FOR UPDATE SKIP LOCKED
+        ),
+        upd_pi AS (
+            UPDATE payment_intent pi
+            SET status = 'EXPIRED'
+            FROM expired_cte e
+            WHERE pi.id = e.id
+            RETURNING pi.id, pi.order_id, pi.exact_amount
+        ),
+        upd_orders AS (
+            UPDATE orders o
+            SET status = 'EXPIRED'
+            FROM upd_pi u
+            WHERE o.id = u.order_id
+        )
+        SELECT exact_amount FROM upd_pi;
+        """
+    )
+
+    async with get_session() as session:
+        async with session.begin():
+            result = await session.execute(stmt, {"batch_size": batch_size})
+            expired_amounts = [str(row[0]) for row in result.all()]
+
+    if not expired_amounts:
+        return 0
+
+    pending_key = get_settings().REDIS_PENDING_AMOUNTS_KEY
+    try:
+        await redis_client.srem(pending_key, *expired_amounts)
+    except RedisError as exc:
+        log.warning(
+            "Failed to release expired amounts from Redis after commit",
+            count=len(expired_amounts),
+            error=str(exc),
+        )
+
+    log.info("Expired stale payment intents", count=len(expired_amounts))
+    return len(expired_amounts)

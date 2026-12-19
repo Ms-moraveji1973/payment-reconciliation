@@ -67,6 +67,11 @@ class PaymentIntent(Base):
                     unique=True,
                     postgresql_where=text("status = 'PENDING'")
                     ),
+                Index(
+                    "idx_payment_intent_pending_expired_at",
+                    expired_at,
+                    postgresql_where=text("status = 'PENDING'"),
+                ),
                 )
 
     @hybrid_property

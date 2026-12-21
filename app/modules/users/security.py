@@ -5,7 +5,6 @@ from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from jwt.exceptions import InvalidTokenError
 from passlib.context import CryptContext
-from pydantic.v1.schema import schema
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.ext.asyncio import AsyncSession
 import secrets
@@ -20,8 +19,7 @@ ALGORITHM = get_settings().ALGORITHM
 SECRET_KEY = get_settings().SECRET_KEY
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/login")
-
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/users/login")
 
 def verify_password(plain_password, hashed_password):
     return pwd_context.verify(plain_password, hashed_password)
@@ -30,12 +28,14 @@ def hash_password(plain_password):
     return pwd_context.hash(plain_password)
 
 
-async def authenticate_user(session,username:str,password:str):
+async def authenticate_user(session, username: str, password: str):
     from .service import get_user_by_username
-    user = await get_user_by_username(username,session)
-    if not user:
+    user = await get_user_by_username(username, session)
+    if not user or not user.hashed_password:
         return False
-    if not await run_in_threadpool(verify_password, password, user.hashed_password) :
+    if not await run_in_threadpool(verify_password, password, user.hashed_password):
+        return False
+    if not user.is_active:
         return False
     return user
 
@@ -74,29 +74,30 @@ def generate_refresh_token_string():
     return secrets.token_urlsafe(32)
 
 
-async def get_current_user(token: Annotated[str,Depends(oauth2_scheme)],db:AsyncSession=Depends(get_db)) -> User | None:
-    from .service import get_user_by_username
+async def get_current_user(
+    token: Annotated[str, Depends(oauth2_scheme)],
+    db: AsyncSession = Depends(get_db),
+) -> User:
+    from .service import get_user_by_id
+
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Could not validate credentials",
         headers={"WWW-Authenticate": "Bearer"},
     )
-    try :
+    try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-
-        # validate type
         if payload.get("type") != "access":
             raise credentials_exception
 
-        username : str = payload.get("sub")
-        if username is None:
+        sub = payload.get("sub")
+        if sub is None:
             raise credentials_exception
-        print("-------- username -------",username)
-        token_data = TokenData(username=username)
-    except InvalidTokenError :
+        token_data = TokenData(user_id=int(sub))
+    except (InvalidTokenError, ValueError, TypeError):
         raise credentials_exception
-    print("-------- username -------",token_data.username)
-    user = await get_user_by_username(token_data.username,db)
-    if user is None:
+
+    user = await get_user_by_id(token_data.user_id, db)
+    if user is None or not user.is_active:
         raise credentials_exception
     return user

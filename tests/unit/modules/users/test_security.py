@@ -31,26 +31,26 @@ def test_hash_and_verify_password():
 @pytest.mark.asyncio
 async def test_authenticate_user_success(mocker, mock_session):
     mock_get_user = mocker.patch("app.modules.users.service.get_user_by_username", new_callable=AsyncMock)
-    fake_user = User(id=1, username="sara", hashed_password=hash_password("valid_pass"))
+    fake_user = User(id=1, username="sara", hashed_password=hash_password("valid_pass"), is_active=True)
     mock_get_user.return_value = fake_user
 
     authenticated = await authenticate_user(mock_session, "sara", "valid_pass")
     assert authenticated == fake_user
 
-
 @pytest.mark.asyncio
-async def test_authenticate_user_not_found(mocker, mock_session):
+async def test_authenticate_user_inactive_returns_false(mocker, mock_session):
     mock_get_user = mocker.patch("app.modules.users.service.get_user_by_username", new_callable=AsyncMock)
-    mock_get_user.return_value = None
+    fake_user = User(id=1, username="sara", hashed_password=hash_password("valid_pass"), is_active=False)
+    mock_get_user.return_value = fake_user
 
-    authenticated = await authenticate_user(mock_session, "unknown_user", "password")
+    authenticated = await authenticate_user(mock_session, "sara", "valid_pass")
     assert authenticated is False
 
 
 @pytest.mark.asyncio
 async def test_authenticate_user_wrong_password(mocker, mock_session):
     mock_get_user = mocker.patch("app.modules.users.service.get_user_by_username", new_callable=AsyncMock)
-    fake_user = User(id=1, username="ali", hashed_password=hash_password("correct_pass"))
+    fake_user = User(id=1, username="ali", hashed_password=hash_password("correct_pass"), is_active=True)
     mock_get_user.return_value = fake_user
 
     authenticated = await authenticate_user(mock_session, "ali", "wrong_pass")
@@ -95,19 +95,55 @@ def test_generate_refresh_token_string():
 
 @pytest.mark.asyncio
 async def test_get_current_user_valid_access_token(mocker, mock_session):
-    token = create_access_token(data={"sub": "valid_user"})
-    mock_get_user = mocker.patch("app.modules.users.service.get_user_by_username", new_callable=AsyncMock)
-    fake_user = User(id=10, username="valid_user")
+    token = create_access_token(data={"sub": "10"})
+    mock_get_user = mocker.patch("app.modules.users.service.get_user_by_id", new_callable=AsyncMock)
+    fake_user = User(id=10, username="valid_user", is_active=True)
     mock_get_user.return_value = fake_user
 
     user = await get_current_user(token=token, db=mock_session)
     assert user == fake_user
-    mock_get_user.assert_awaited_once_with("valid_user", mock_session)
+    mock_get_user.assert_awaited_once_with(10, mock_session)
+
+
+@pytest.mark.asyncio
+async def test_get_current_user_rejects_inactive_user(mocker, mock_session):
+    token = create_access_token(data={"sub": "10"})
+    mock_get_user = mocker.patch("app.modules.users.service.get_user_by_id", new_callable=AsyncMock)
+    mock_get_user.return_value = User(id=10, username="banned_user", is_active=False)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await get_current_user(token=token, db=mock_session)
+
+    assert exc_info.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_get_current_user_rejects_non_numeric_sub(mock_session):
+    token = create_access_token(data={"sub": "not_an_int"})
+
+    with pytest.raises(HTTPException) as exc_info:
+        await get_current_user(token=token, db=mock_session)
+
+    assert exc_info.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_get_current_user_not_in_database(mocker, mock_session):
+    token = create_access_token(data={"sub": "999"})
+    mock_get_user = mocker.patch("app.modules.users.service.get_user_by_id", new_callable=AsyncMock)
+    mock_get_user.return_value = None
+
+    with pytest.raises(HTTPException) as exc_info:
+        await get_current_user(token=token, db=mock_session)
+
+    assert exc_info.value.status_code == 401
+    mock_get_user.assert_awaited_once_with(999, mock_session)
+
 
 
 @pytest.mark.asyncio
 async def test_get_current_user_rejects_refresh_token(mock_session):
-    refresh_tok = create_refresh_token(sub="valid_user", jti="jti_789")
+    refresh_tok = create_refresh_token(sub="10", jti="jti_789")
 
     with pytest.raises(HTTPException) as exc_info:
         await get_current_user(token=refresh_tok, db=mock_session)
@@ -131,17 +167,5 @@ async def test_get_current_user_missing_sub(mock_session):
 async def test_get_current_user_invalid_token_string(mock_session):
     with pytest.raises(HTTPException) as exc_info:
         await get_current_user(token="not.a.valid.jwt.token", db=mock_session)
-
-    assert exc_info.value.status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_get_current_user_not_in_database(mocker, mock_session):
-    token = create_access_token(data={"sub": "ghost_user"})
-    mock_get_user = mocker.patch("app.modules.users.service.get_user_by_username", new_callable=AsyncMock)
-    mock_get_user.return_value = None
-
-    with pytest.raises(HTTPException) as exc_info:
-        await get_current_user(token=token, db=mock_session)
 
     assert exc_info.value.status_code == 401

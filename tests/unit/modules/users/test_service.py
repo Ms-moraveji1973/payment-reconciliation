@@ -18,6 +18,7 @@ from app.modules.users.service import (
     revoke_refresh_token,
     revoke_family_token,
     revoke_all_tokens,
+    get_user_by_id
 )
 from app.modules.users.schema import UserAuthDTO, UserTelegramSchema
 from app.modules.users.models import User, RefreshToken
@@ -26,6 +27,7 @@ from app.modules.users.exceptions import (
     UsernameAlreadyExistsError,
     TokenRevocationError,
     RefreshTokenConflictError,
+    InvalidCredentialsError
 )
 
 
@@ -93,18 +95,24 @@ async def test_register_user_service_duplicate_username(mock_session):
 
 @pytest.mark.asyncio
 async def test_get_user_by_username(mock_session):
-    fake_user = User(id=5, username="john_doe", name="John", hashed_password="hashed_pw")
+    fake_user = User(id=5, username="john_doe", name="John", hashed_password="hashed_pw", is_active=True)
     mock_result = MagicMock()
     mock_result.scalar_one_or_none.return_value = fake_user
     mock_session.execute.return_value = mock_result
 
     user = await get_user_by_username("john_doe", mock_session)
-    assert user == UserAuthDTO(
-        id=5,
-        username="john_doe",
-        hashed_password="hashed_pw",
-    )
+    assert user == fake_user
 
+
+@pytest.mark.asyncio
+async def test_get_user_by_id(mock_session):
+    fake_user = User(id=5, username="john_doe", name="John", admin=True, is_active=True)
+    mock_result = MagicMock()
+    mock_result.scalar_one_or_none.return_value = fake_user
+    mock_session.execute.return_value = mock_result
+
+    user = await get_user_by_id(5, mock_session)
+    assert user == fake_user
 
 @pytest.mark.asyncio
 async def test_get_all_users_pagination_without_cursor(mock_session):
@@ -226,6 +234,40 @@ async def test_revoke_all_tokens_success_and_error(mock_session):
 
 
 @pytest.mark.asyncio
+async def test_auth_service_login_rejects_passwordless_user(mocker):
+    read_session = AsyncMock()
+
+    @asynccontextmanager
+    async def session_factory():
+        yield read_session
+
+    auth_dto = UserAuthDTO(id=2, username="tg_user", hashed_password=None, is_active=True)
+    mocker.patch.object(AuthService, "_get_user_auth", new_callable=AsyncMock, return_value=auth_dto)
+
+    service = AuthService(session_factory=session_factory)
+    with pytest.raises(InvalidCredentialsError):
+        await service.login("tg_user", "any_password")
+
+
+@pytest.mark.asyncio
+async def test_auth_service_login_rejects_inactive_user(mocker):
+    read_session = AsyncMock()
+
+    @asynccontextmanager
+    async def session_factory():
+        yield read_session
+
+    auth_dto = UserAuthDTO(id=3, username="banned", hashed_password="hashed_pw", is_active=False)
+    mocker.patch.object(AuthService, "_get_user_auth", new_callable=AsyncMock, return_value=auth_dto)
+    mocker.patch("app.modules.users.service.verify_password", return_value=True)
+
+    service = AuthService(session_factory=session_factory)
+    with pytest.raises(InvalidCredentialsError):
+        await service.login("banned", "secret")
+
+
+
+@pytest.mark.asyncio
 async def test_auth_service_login_commit_integrity_error(mocker):
     read_session = AsyncMock()
     write_session = AsyncMock()
@@ -235,7 +277,9 @@ async def test_auth_service_login_commit_integrity_error(mocker):
     async def session_factory():
         yield next(sessions)
 
-    auth_dto = UserAuthDTO(id=1, username="test_login", hashed_password="hashed_pw")
+    auth_dto = UserAuthDTO(
+        id=1, username="test_login", hashed_password="hashed_pw", is_active=True
+    )
     mocker.patch.object(AuthService, "_get_user_auth", new_callable=AsyncMock, return_value=auth_dto)
     mocker.patch("app.modules.users.service.verify_password", return_value=True)
     mocker.patch("app.modules.users.service.create_access_token", return_value="fake_access_token")

@@ -56,18 +56,16 @@ async def register_user_service(username:str, password:str, name:str, session:As
     return new_user
 
 
-async def get_user_by_username(username:str,session:AsyncSession) -> UserAuthDTO | None:
+async def get_user_by_username(username:str,session:AsyncSession) -> User | None:
     stmt = select(User).where(User.username == username)
     result = await session.execute(stmt)
-    user = result.scalar_one_or_none()
-    if user is None:
-        return None
-    print(user)
-    return UserAuthDTO(
-        id=user.id,
-        username=user.username,
-        hashed_password=user.hashed_password
-    )
+    return result.scalar_one_or_none()
+
+
+async def get_user_by_id(user_id: int, session: AsyncSession) -> User | None:
+    stmt = select(User).where(User.id == user_id)
+    result = await session.execute(stmt)
+    return result.scalar_one_or_none()
 
 
 async def get_all_users(cursor: Optional[int], limit: int, session: AsyncSession) -> tuple[list[User],Optional[int],bool]:
@@ -147,7 +145,7 @@ class AuthService:
     async def _get_user_auth(
         self, session: AsyncSession, username: str
     ) -> UserAuthDTO | None:
-        stmt = select(User.id, User.username, User.hashed_password).where(
+        stmt = select(User.id, User.username, User.hashed_password, User.is_active).where(
             User.username == username
         )
         result = await session.execute(stmt)
@@ -158,32 +156,35 @@ class AuthService:
             id=row.id,
             username=row.username,
             hashed_password=row.hashed_password,
+            is_active=row.is_active,
         )
 
     async def login(self, username: str, password: str) -> dict[str, str]:
         async with self._session_factory() as session:
             user = await self._get_user_auth(session, username)
 
-        if not user:
+        if not user or not user.hashed_password:
             raise InvalidCredentialsError()
 
         is_valid = await run_in_threadpool(
             verify_password, password, user.hashed_password
         )
-        if not is_valid:
+        if not is_valid or not user.is_active:
             raise InvalidCredentialsError()
 
         settings = get_settings()
+        subject = str(user.id)
         a_expires_delta = timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
         access_token = create_access_token(
-            data={"sub": user.username},
+            data={"sub": subject},
             expires_delta=a_expires_delta,
         )
 
         jti = generate_refresh_token_string()
         rt_expires_delta = timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
         rt_expires_date = datetime.now(timezone.utc) + rt_expires_delta
-        refresh_token = create_refresh_token(user.username, jti, rt_expires_delta)
+        refresh_token = create_refresh_token(subject, jti, rt_expires_delta)
+
 
         async with self._session_factory() as session:
             refresh_token_record = await create_refresh_token_record_service(

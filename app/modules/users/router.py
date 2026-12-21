@@ -31,7 +31,8 @@ from .service import (create_telegram_user_service,
                       get_refresh_token,
                       revoke_refresh_token,
                       revoke_family_token,
-                      AuthService
+                      AuthService,
+                      get_user_by_id
                       )
 
 from .security import (create_access_token,
@@ -159,24 +160,34 @@ async def refresh_token(rf_token:RefreshTokenRequest, session:AsyncSession = Dep
                 detail="Refresh token expired",
             )
     # check match current user id with refresh user_id
-    user = await get_user_by_username(sub,session)
-    if user is None :
-        await revoke_family_token(session,rt_record.family_id)
+    try:
+        token_user_id = int(sub)
+    except (TypeError, ValueError):
+        await revoke_family_token(session, rt_record.family_id)
         await session.commit()
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,detail="User not found")
-    current_user_id,current_username = user.id, user.username
-    if current_user_id != rt_record.user_id :
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,detail="Invalid token")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token payload")
 
-    # create new refresh token
+    user = await get_user_by_id(token_user_id, session)
+    if user is None or not user.is_active:
+        await revoke_family_token(session, rt_record.family_id)
+        await session.commit()
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or inactive")
+
+    if user.id != rt_record.user_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid token")
+
+    subject = str(user.id)
     new_jti = generate_refresh_token_string()
     new_rt_expires_delta = timedelta(days=get_settings().REFRESH_TOKEN_EXPIRE_DAYS)
     new_rt_expires_date = datetime.now(timezone.utc) + new_rt_expires_delta
-    create_new_rt_token = create_refresh_token(current_username, new_jti, new_rt_expires_delta)
-    create_new_rt_record= await create_refresh_token_record_service(session, current_user_id, new_jti, new_rt_expires_date, rt_record.family_id)
-    # create new access token
+    create_new_rt_token = create_refresh_token(subject, new_jti, new_rt_expires_delta)
+    create_new_rt_record = await create_refresh_token_record_service(
+        session, user.id, new_jti, new_rt_expires_date, rt_record.family_id
+    )
     new_at_expires_delta = timedelta(minutes=get_settings().ACCESS_TOKEN_EXPIRE_MINUTES)
-    create_new_access_token = create_access_token(data={"sub":current_username},expires_delta=new_at_expires_delta)
+    create_new_access_token = create_access_token(
+        data={"sub": subject}, expires_delta=new_at_expires_delta
+    )
     if not create_new_rt_record :
         await session.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT,detail="Refresh Token Conflict")

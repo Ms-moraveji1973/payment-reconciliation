@@ -39,6 +39,7 @@ from .exceptions import (
 
 from app.modules.users.security import oauth2_scheme
 from app.core.config import get_settings
+import hmac
 
 config = get_settings()
 
@@ -105,7 +106,7 @@ async def get_orders(current_user: Annotated[User, Depends(get_current_user)], s
 
 @router.post("/transaction", response_model=SmsWebhookPayloadResponse, status_code=status.HTTP_200_OK)
 async def receive_transaction(sms_transaction:SmsWebhookPayload, token:Annotated[str, Depends(oauth2_scheme)], session:AsyncSession = Depends(get_db), redis_client: redis.Redis = Depends(get_redis)):
-    if token == config.TOKEN_VERIFICATION :
+    if hmac.compare_digest(token.encode("utf-8"), config.TOKEN_VERIFICATION.encode("utf-8")):
         request_log = log.bind(payload=sms_transaction.model_dump())
         request_log.info("transaction")
         content = sms_transaction.content
@@ -125,6 +126,7 @@ async def receive_transaction(sms_transaction:SmsWebhookPayload, token:Annotated
         except DuplicateOutboxEventError:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="The event data already exists")
         except Exception:
+            log.exception("Internal Error")
             raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Internal Error")
     else:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="The TOKEN is invalid")

@@ -17,6 +17,8 @@ from .models import User
 
 ALGORITHM = get_settings().ALGORITHM
 SECRET_KEY = get_settings().SECRET_KEY
+REFRESH_SECRET_KEY = get_settings().REFRESH_SECRET_KEY
+
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/users/login")
@@ -62,12 +64,12 @@ def create_refresh_token(sub:str, jti:str, expires_delta:timedelta | None = None
     else:
         expire = datetime.now(timezone.utc) + timedelta(days=7)
     to_encode.update({"exp": expire,"type":"refresh"})
-    encode_refresh_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    encode_refresh_jwt = jwt.encode(to_encode, REFRESH_SECRET_KEY, algorithm=ALGORITHM)
     return encode_refresh_jwt
 
 
 def decode_refresh_token(refresh_token:str):
-    return jwt.decode(refresh_token, SECRET_KEY, algorithms=[ALGORITHM])
+    return jwt.decode(refresh_token, REFRESH_SECRET_KEY, algorithms=[ALGORITHM])
 
 
 def generate_refresh_token_string():

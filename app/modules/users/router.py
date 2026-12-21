@@ -203,7 +203,7 @@ async def refresh_token(rf_token:RefreshTokenRequest, session:AsyncSession = Dep
 
 
 @router.get("/get-users",response_model=CursorResponse[UserTelegramResponseSchema],status_code=status.HTTP_200_OK)
-async def get_users(params: CursorParams = Depends(), session:AsyncSession = Depends(get_db)):
+async def get_users(current_admin : Annotated[User, Depends(get_current_user)], params: CursorParams = Depends(), session:AsyncSession = Depends(get_db)):
     users,next_cursor,has_more = await get_all_users(params.cursor,params.limit,session)
     return CursorResponse(
         items=users,

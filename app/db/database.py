@@ -47,12 +47,6 @@ async def test_async_connection() -> bool:
         async with engine.connect() as conn:
             result = await conn.execute(text("SELECT 1"))
             value = result.scalar()
-            print(f" database connection test passed (result: {value})")
-
             return True
     except Exception as e:
-        print("--- DEBUG CONFIG ---")
-        print(f"Postgres Host: {config.DATABASE_URL}")
-        print(f"Redis Host: {config.REDIS_HOST}")
-        print(f" database connection test failed: {e}")
         return False

@@ -20,7 +20,8 @@ class UserRegisterSchema(BaseModel):
 
 
 class UserResponseSchema(BaseModel):
-    username: str
+    id : int
+    username: Optional[str]
     name: str
     is_active: Optional[bool]
     joined_at: Optional[datetime]
@@ -36,7 +37,7 @@ class RefreshTokenRequest(BaseModel):
     refresh_token : str | None = None
 
 class TokenData(BaseModel):
-    username: str | None = None
+    user_id : int
 
 
 class UserTelegramSchema(BaseModel):
@@ -103,5 +104,6 @@ class CursorResponse(BaseModel, Generic[T]):
 @dataclass(frozen=True, slots=True)
 class UserAuthDTO:
     id: int
-    username: str
-    hashed_password: str
+    username: str | None
+    hashed_password: str | None
+    is_active: bool

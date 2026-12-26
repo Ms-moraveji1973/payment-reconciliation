@@ -44,7 +44,13 @@ from .security import (create_access_token,
                        )
 
 from .models import User
-from app.db.redis_db import get_redis, add_token_to_grace_period, token_in_grace_period
+from redis.exceptions import RedisError
+from app.db.redis_db import (
+    get_redis,
+    add_token_to_grace_period,
+    token_in_grace_period,
+    refresh_rotation_lock,
+)
 from app.core.config import get_settings
 from app.db.database import get_db, get_session_factory, SessionFactory
 from app.core.logger import log
@@ -105,101 +111,170 @@ async def read_users_me(
     return current_user
 
 
-@router.post("/refresh",response_model=TokenResponse)
-async def refresh_token(rf_token:RefreshTokenRequest, session:AsyncSession = Depends(get_db), redis_client: redis.Redis = Depends(get_redis)):
-    try :
-        if rf_token.refresh_token is None :
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,detail="Refresh Token missing")
-        payload =  decode_refresh_token(rf_token.refresh_token)
+@router.post("/refresh", response_model=TokenResponse)
+async def refresh_token(
+    rf_token: RefreshTokenRequest,
+    session: AsyncSession = Depends(get_db),
+    redis_client: redis.Redis = Depends(get_redis),
+):
+    if rf_token.refresh_token is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh Token missing",
+        )
 
+    try:
+        payload = decode_refresh_token(rf_token.refresh_token)
     except ExpiredSignatureError:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token has expired")
-
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token has expired",
+        )
     except DecodeError:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token in decoding refresh token")
-
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token in decoding refresh token",
+        )
     except InvalidTokenError:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
-
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid refresh token",
+        )
     except Exception as e:
-        error_msg = str(e)
-        log.error(error_msg)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Error processing token")
+        log.error(str(e))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Error processing token",
+        )
 
-    # validate type
     if payload.get("type") != "refresh":
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,detail="Invalid token type")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token type",
+        )
 
-    jti : str | None = payload.get("jti")
-    sub : str | None = payload.get("sub")
+    jti: str | None = payload.get("jti")
+    sub: str | None = payload.get("sub")
+    if jti is None or sub is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token in payload",
+        )
 
-    if jti is None or sub is None :
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,detail="Invalid token in payload")
-    rt_record = await validate_and_revoke_refresh_token_service(session,jti)
+    try:
+        grace_period_result = await token_in_grace_period(redis_client, jti)
+        if grace_period_result:
+            return grace_period_result
+    except RedisError as exc:
+        log.warning("Redis unavailable while checking grace period", error=str(exc))
 
-    if rt_record is None :
-        get_rt_record = await get_refresh_token(session,jti)
+    try:
+        async with refresh_rotation_lock(redis_client, jti) as acquired:
+            if not acquired:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Token refresh already in progress, please retry",
+                )
 
-        if get_rt_record is None :
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
-
-        elif get_rt_record.is_revoked :
-            grace_period_result = await token_in_grace_period(redis_client,jti)
-            if not grace_period_result :
-                await revoke_family_token(session,get_rt_record.family_id)
-                await session.commit()
-                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token Expired")
-            else:
+            grace_period_result = await token_in_grace_period(redis_client, jti)
+            if grace_period_result:
                 return grace_period_result
 
-        if get_rt_record.expires_at < datetime.now(timezone.utc):
-            await revoke_refresh_token(session,jti)
-            await session.commit()
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Refresh token expired",
+            rt_record = await validate_and_revoke_refresh_token_service(session, jti)
+            if rt_record is None:
+                get_rt_record = await get_refresh_token(session, jti)
+                if get_rt_record is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Invalid token",
+                    )
+
+                if get_rt_record.is_revoked:
+                    await revoke_family_token(session, get_rt_record.family_id)
+                    await session.commit()
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Token Expired",
+                    )
+
+                if get_rt_record.expires_at < datetime.now(timezone.utc):
+                    await revoke_refresh_token(session, jti)
+                    await session.commit()
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Refresh token expired",
+                    )
+
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid token",
+                )
+
+            try:
+                token_user_id = int(sub)
+            except (TypeError, ValueError):
+                await revoke_family_token(session, rt_record.family_id)
+                await session.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid token payload",
+                )
+
+            user = await get_user_by_id(token_user_id, session)
+            if user is None or not user.is_active:
+                await revoke_family_token(session, rt_record.family_id)
+                await session.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="User not found or inactive",
+                )
+
+            if user.id != rt_record.user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Invalid token",
+                )
+
+            subject = str(user.id)
+            new_jti = generate_refresh_token_string()
+            new_rt_expires_delta = timedelta(days=get_settings().REFRESH_TOKEN_EXPIRE_DAYS)
+            new_rt_expires_date = datetime.now(timezone.utc) + new_rt_expires_delta
+            create_new_rt_token = create_refresh_token(subject, new_jti, new_rt_expires_delta)
+            create_new_rt_record = await create_refresh_token_record_service(
+                session, user.id, new_jti, new_rt_expires_date, rt_record.family_id
             )
-    # check match current user id with refresh user_id
-    try:
-        token_user_id = int(sub)
-    except (TypeError, ValueError):
-        await revoke_family_token(session, rt_record.family_id)
-        await session.commit()
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token payload")
+            new_at_expires_delta = timedelta(minutes=get_settings().ACCESS_TOKEN_EXPIRE_MINUTES)
+            create_new_access_token = create_access_token(
+                data={"sub": subject}, expires_delta=new_at_expires_delta
+            )
+            if not create_new_rt_record:
+                await session.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Refresh Token Conflict",
+                )
 
-    user = await get_user_by_id(token_user_id, session)
-    if user is None or not user.is_active:
-        await revoke_family_token(session, rt_record.family_id)
-        await session.commit()
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or inactive")
+            await session.commit()
+            await session.refresh(create_new_rt_record)
 
-    if user.id != rt_record.user_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid token")
+            try:
+                await add_token_to_grace_period(
+                    redis_client, jti, create_new_access_token, create_new_rt_token
+                )
+            except RedisError as exc:
+                log.warning("Failed to store refresh grace period", error=str(exc))
 
-    subject = str(user.id)
-    new_jti = generate_refresh_token_string()
-    new_rt_expires_delta = timedelta(days=get_settings().REFRESH_TOKEN_EXPIRE_DAYS)
-    new_rt_expires_date = datetime.now(timezone.utc) + new_rt_expires_delta
-    create_new_rt_token = create_refresh_token(subject, new_jti, new_rt_expires_delta)
-    create_new_rt_record = await create_refresh_token_record_service(
-        session, user.id, new_jti, new_rt_expires_date, rt_record.family_id
-    )
-    new_at_expires_delta = timedelta(minutes=get_settings().ACCESS_TOKEN_EXPIRE_MINUTES)
-    create_new_access_token = create_access_token(
-        data={"sub": subject}, expires_delta=new_at_expires_delta
-    )
-    if not create_new_rt_record :
-        await session.rollback()
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT,detail="Refresh Token Conflict")
-
-
-    await session.commit()
-    await session.refresh(create_new_rt_record)
-    await add_token_to_grace_period(redis_client, jti, create_new_access_token, create_new_rt_token)
-
-
-
-    return {"access_token": create_new_access_token, "refresh_token": create_new_rt_token, "token_type": "bearer"}
+            return {
+                "access_token": create_new_access_token,
+                "refresh_token": create_new_rt_token,
+                "token_type": "bearer",
+            }
+    except RedisError as exc:
+        log.error("Redis unavailable during refresh rotation", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service temporarily unavailable",
+        )
 
 
 @router.get("/get-users",response_model=CursorResponse[UserTelegramResponseSchema],status_code=status.HTTP_200_OK)
